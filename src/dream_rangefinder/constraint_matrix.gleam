@@ -1,4 +1,39 @@
-//// Constraint matrix analysis - identifies which packages force version constraints
+//// Constraint matrix analysis for identifying version bottlenecks.
+////
+//// This module builds a matrix showing what version constraints each package
+//// places on shared dependencies. It's used to:
+////
+//// 1. Identify which packages are forcing high minimum versions
+//// 2. Calculate theoretical minimum versions before testing
+//// 3. Suggest "what-if" scenarios for widening compatibility
+////
+//// ## How It Works
+////
+//// For each dependency in your project, we fetch its requirements from Hex
+//// and extract the minimum version it requires for shared dependencies.
+//// By comparing these across all packages, we can identify bottlenecks.
+////
+//// ## Example
+////
+//// If your project has:
+//// - gleam_json requiring gleam_stdlib >= 0.34.0
+//// - gleam_http requiring gleam_stdlib >= 0.36.0
+////
+//// The matrix will show that gleam_http is the bottleneck forcing
+//// gleam_stdlib to >= 0.36.0.
+////
+//// ```gleam
+//// import dream_rangefinder/constraint_matrix
+////
+//// let matrix = constraint_matrix.build_matrix(package_names, current_versions)
+//// let bottlenecks = constraint_matrix.find_bottlenecks(matrix)
+////
+//// list.each(bottlenecks, fn(bottleneck) {
+////   io.println(bottleneck.dependency_name <> " >= " <>
+////     version.to_string(bottleneck.minimum_version) <>
+////     " (forced by: " <> string.join(bottleneck.forced_by, ", ") <> ")")
+//// })
+//// ```
 
 import dream_rangefinder/hex_client.{type Requirement}
 import dream_rangefinder/version.{type Version}
@@ -11,10 +46,33 @@ import gleam/order
 import gleam/set.{type Set}
 import gleam/string
 
-/// Delay between Hex API calls to avoid rate limiting (milliseconds)
+/// Delay between Hex API calls to avoid rate limiting (milliseconds).
 const api_delay_ms = 700
 
-/// A package with its current version and requirements
+/// A package with its version and requirements on other packages.
+///
+/// This represents one row in the constraint matrix, showing what
+/// constraints this package places on shared dependencies.
+///
+/// ## Fields
+///
+/// - `name`: Package name
+/// - `version`: The version we fetched requirements for
+/// - `is_dev_dependency`: Whether this is a dev-dependency
+/// - `requirements`: List of requirements this package has
+///
+/// ## Example
+///
+/// ```gleam
+/// PackageConstraints(
+///   name: "gleam_json",
+///   version: Version(2, 0, 0),
+///   is_dev_dependency: False,
+///   requirements: [
+///     Requirement("gleam_stdlib", ">= 0.34.0 and < 2.0.0"),
+///   ],
+/// )
+/// ```
 pub type PackageConstraints {
   PackageConstraints(
     name: String,
@@ -24,7 +82,24 @@ pub type PackageConstraints {
   )
 }
 
-/// The constraint matrix - maps package name to its constraints on other packages
+/// The constraint matrix showing what each package requires.
+///
+/// Contains the full analysis including packages, shared dependencies,
+/// and identified bottlenecks.
+///
+/// ## Fields
+///
+/// - `packages`: List of packages with their constraints
+/// - `shared_dependencies`: Dependencies that appear in multiple packages
+/// - `bottlenecks`: Identified version bottlenecks
+///
+/// ## Example
+///
+/// ```gleam
+/// let matrix = constraint_matrix.build_matrix(packages, versions)
+/// io.println("Analyzing " <> int.to_string(list.length(matrix.packages)) <> " packages")
+/// io.println("Found " <> int.to_string(list.length(matrix.bottlenecks)) <> " bottlenecks")
+/// ```
 pub type ConstraintMatrix {
   ConstraintMatrix(
     packages: List(PackageConstraints),
@@ -33,7 +108,31 @@ pub type ConstraintMatrix {
   )
 }
 
-/// Bottleneck info for a single dependency
+/// Information about a version bottleneck.
+///
+/// A bottleneck occurs when one or more packages force a minimum version
+/// higher than others require. This information helps maintainers understand
+/// why they can't support older versions.
+///
+/// ## Fields
+///
+/// - `dependency_name`: The dependency being constrained
+/// - `minimum_version`: The highest required minimum version
+/// - `forced_by`: Package(s) requiring this version
+/// - `could_be_lowered_to`: If dev deps removed, what could it be lowered to
+/// - `if_you_loosen`: Which dev deps to loosen to achieve lower version
+///
+/// ## Example
+///
+/// ```gleam
+/// Bottleneck(
+///   dependency_name: "gleam_stdlib",
+///   minimum_version: Version(0, 36, 0),
+///   forced_by: ["gleam_http"],
+///   could_be_lowered_to: Some(Version(0, 34, 0)),
+///   if_you_loosen: ["gleeunit"],
+/// )
+/// ```
 pub type Bottleneck {
   Bottleneck(
     dependency_name: String,
@@ -44,7 +143,32 @@ pub type Bottleneck {
   )
 }
 
-/// Build the constraint matrix by fetching requirements for each package
+/// Build the constraint matrix by fetching requirements for each package.
+///
+/// This fetches the requirements for each package from Hex and builds
+/// a matrix showing version constraints. Uses rate limiting to avoid
+/// hitting Hex API limits.
+///
+/// ## Arguments
+///
+/// - `package_names`: List of package names to analyze
+/// - `current_versions`: Map of package names to their current versions
+///
+/// ## Returns
+///
+/// A `ConstraintMatrix` with packages, shared dependencies, and bottlenecks.
+///
+/// ## Example
+///
+/// ```gleam
+/// let packages = ["gleam_stdlib", "gleam_json", "gleam_http"]
+/// let versions = dict.from_list([
+///   #("gleam_stdlib", Version(0, 36, 0)),
+///   #("gleam_json", Version(2, 0, 0)),
+///   #("gleam_http", Version(3, 6, 0)),
+/// ])
+/// let matrix = constraint_matrix.build_matrix(packages, versions)
+/// ```
 pub fn build_matrix(
   package_names: List(String),
   current_versions: Dict(String, Version),
@@ -52,7 +176,20 @@ pub fn build_matrix(
   build_matrix_with_dev_deps(package_names, current_versions, set.new())
 }
 
-/// Build the constraint matrix with dev dependency info
+/// Build the constraint matrix with dev dependency information.
+///
+/// Like `build_matrix`, but also tracks which packages are dev dependencies.
+/// This enables the "what-if" analysis to suggest removing dev deps.
+///
+/// ## Arguments
+///
+/// - `package_names`: List of package names to analyze
+/// - `current_versions`: Map of package names to their current versions
+/// - `dev_dependencies`: Set of package names that are dev dependencies
+///
+/// ## Returns
+///
+/// A `ConstraintMatrix` with packages marked as dev/production.
 pub fn build_matrix_with_dev_deps(
   package_names: List(String),
   current_versions: Dict(String, Version),
@@ -79,7 +216,7 @@ pub fn build_matrix_with_dev_deps(
   )
 }
 
-/// Fetch package constraints for all packages with rate limiting
+/// Fetch package constraints for all packages with rate limiting.
 fn fetch_all_package_constraints(
   package_names: List(String),
   current_versions: Dict(String, Version),
@@ -94,7 +231,7 @@ fn fetch_all_package_constraints(
   )
 }
 
-/// Loop helper for fetching package constraints
+/// Loop helper for fetching package constraints.
 fn fetch_package_constraints_loop(
   remaining_names: List(String),
   current_versions: Dict(String, Version),
@@ -128,7 +265,7 @@ fn fetch_package_constraints_loop(
   }
 }
 
-/// Fetch constraints for a single package
+/// Fetch constraints for a single package.
 fn fetch_single_package_constraints(
   name: String,
   current_versions: Dict(String, Version),
@@ -145,7 +282,7 @@ fn fetch_single_package_constraints(
   }
 }
 
-/// Fetch requirements for a package at a specific version
+/// Fetch requirements for a package at a specific version.
 fn fetch_requirements_for_version(
   name: String,
   current_version: Version,
@@ -169,7 +306,7 @@ fn fetch_requirements_for_version(
   }
 }
 
-/// Calculate bottlenecks from package constraints
+/// Calculate bottlenecks from package constraints.
 fn calculate_bottlenecks(
   packages: List(PackageConstraints),
   shared_deps: List(String),
@@ -178,7 +315,7 @@ fn calculate_bottlenecks(
   calculate_bottlenecks_loop(packages, shared_deps, dev_dependencies, [])
 }
 
-/// Loop helper for calculating bottlenecks
+/// Loop helper for calculating bottlenecks.
 fn calculate_bottlenecks_loop(
   packages: List(PackageConstraints),
   remaining_deps: List(String),
@@ -198,7 +335,7 @@ fn calculate_bottlenecks_loop(
   }
 }
 
-/// Analyze a single dependency for bottlenecks
+/// Analyze a single dependency for bottlenecks.
 fn analyze_dependency(
   packages: List(PackageConstraints),
   dependency_name: String,
@@ -219,7 +356,7 @@ fn analyze_dependency(
   }
 }
 
-/// Collect version constraints for a dependency from all packages
+/// Collect version constraints for a dependency from all packages.
 fn collect_constraints_for_dependency(
   packages: List(PackageConstraints),
   dependency_name: String,
@@ -227,7 +364,7 @@ fn collect_constraints_for_dependency(
   collect_constraints_loop(packages, dependency_name, [])
 }
 
-/// Loop helper for collecting constraints
+/// Loop helper for collecting constraints.
 fn collect_constraints_loop(
   remaining_packages: List(PackageConstraints),
   dependency_name: String,
@@ -246,7 +383,7 @@ fn collect_constraints_loop(
   }
 }
 
-/// Extract the constraint a package places on a dependency
+/// Extract the constraint a package places on a dependency.
 fn extract_constraint_for_dependency(
   package: PackageConstraints,
   dependency_name: String,
@@ -258,7 +395,7 @@ fn extract_constraint_for_dependency(
   }
 }
 
-/// Find a requirement by name in a list
+/// Find a requirement by name in a list.
 fn find_requirement_by_name(
   requirements: List(Requirement),
   target_name: String,
@@ -273,7 +410,7 @@ fn find_requirement_by_name(
   }
 }
 
-/// Extract minimum version from a requirement
+/// Extract minimum version from a requirement.
 fn extract_minimum_from_requirement(
   package: PackageConstraints,
   requirement: Requirement,
@@ -285,7 +422,7 @@ fn extract_minimum_from_requirement(
   }
 }
 
-/// Build a bottleneck from collected constraints
+/// Build a bottleneck from collected constraints.
 fn build_bottleneck_from_constraints(
   constraints: List(#(String, Version, Bool)),
   dependency_name: String,
@@ -315,14 +452,14 @@ fn build_bottleneck_from_constraints(
   }
 }
 
-/// Sort constraints by version in descending order
+/// Sort constraints by version in descending order.
 fn sort_constraints_by_version_descending(
   constraints: List(#(String, Version, Bool)),
 ) -> List(#(String, Version, Bool)) {
   list.sort(constraints, compare_constraints_by_version_descending)
 }
 
-/// Compare two constraints by version in descending order
+/// Compare two constraints by version in descending order.
 fn compare_constraints_by_version_descending(
   constraint_a: #(String, Version, Bool),
   constraint_b: #(String, Version, Bool),
@@ -332,7 +469,7 @@ fn compare_constraints_by_version_descending(
   version.compare(version_b, version_a)
 }
 
-/// Find packages that are forcing a specific version
+/// Find packages that are forcing a specific version.
 fn find_packages_forcing_version(
   constraints: List(#(String, Version, Bool)),
   target_version: Version,
@@ -340,7 +477,7 @@ fn find_packages_forcing_version(
   find_packages_forcing_version_loop(constraints, target_version, [])
 }
 
-/// Loop helper for finding forcing packages
+/// Loop helper for finding forcing packages.
 fn find_packages_forcing_version_loop(
   remaining: List(#(String, Version, Bool)),
   target_version: Version,
@@ -360,7 +497,7 @@ fn find_packages_forcing_version_loop(
   }
 }
 
-/// What-if analysis: check if we could lower the minimum by loosening dev deps
+/// What-if analysis: check if we could lower the minimum by loosening dev deps.
 fn what_if_loosen_dev_deps(
   constraints: List(#(String, Version, Bool)),
   highest_version: Version,
@@ -382,7 +519,7 @@ fn what_if_loosen_dev_deps(
   }
 }
 
-/// Find dev dependencies forcing a version
+/// Find dev dependencies forcing a version.
 fn find_dev_deps_forcing_version(
   constraints: List(#(String, Version, Bool)),
   target_version: Version,
@@ -390,7 +527,7 @@ fn find_dev_deps_forcing_version(
   find_dev_deps_forcing_version_loop(constraints, target_version, [])
 }
 
-/// Loop helper for finding dev deps forcing version
+/// Loop helper for finding dev deps forcing version.
 fn find_dev_deps_forcing_version_loop(
   remaining: List(#(String, Version, Bool)),
   target_version: Version,
@@ -411,7 +548,7 @@ fn find_dev_deps_forcing_version_loop(
   }
 }
 
-/// Filter constraints to only non-dev dependencies
+/// Filter constraints to only non-dev dependencies.
 fn filter_non_dev_constraints(
   constraints: List(#(String, Version, Bool)),
   dev_dependencies: Set(String),
@@ -419,7 +556,7 @@ fn filter_non_dev_constraints(
   filter_non_dev_constraints_loop(constraints, dev_dependencies, [])
 }
 
-/// Loop helper for filtering non-dev constraints
+/// Loop helper for filtering non-dev constraints.
 fn filter_non_dev_constraints_loop(
   remaining: List(#(String, Version, Bool)),
   dev_dependencies: Set(String),
@@ -439,7 +576,7 @@ fn filter_non_dev_constraints_loop(
   }
 }
 
-/// Analyze non-dev constraints for what-if analysis
+/// Analyze non-dev constraints for what-if analysis.
 fn analyze_non_dev_constraints(
   non_dev_constraints: List(#(String, Version, Bool)),
   highest_version: Version,
@@ -455,7 +592,7 @@ fn analyze_non_dev_constraints(
   }
 }
 
-/// Extract what-if result from sorted non-dev constraints
+/// Extract what-if result from sorted non-dev constraints.
 fn extract_what_if_result(
   sorted_constraints: List(#(String, Version, Bool)),
   highest_version: Version,
@@ -472,13 +609,50 @@ fn extract_what_if_result(
   }
 }
 
-/// Get bottlenecks from the matrix (they're pre-calculated)
+/// Get bottlenecks from the matrix.
+///
+/// Returns the pre-calculated bottlenecks from when the matrix was built.
+///
+/// ## Arguments
+///
+/// - `matrix`: The constraint matrix
+///
+/// ## Returns
+///
+/// List of identified bottlenecks.
+///
+/// ## Example
+///
+/// ```gleam
+/// let bottlenecks = constraint_matrix.find_bottlenecks(matrix)
+/// list.each(bottlenecks, fn(bottleneck) {
+///   io.println(bottleneck.dependency_name <> " is a bottleneck")
+/// })
+/// ```
 pub fn find_bottlenecks(matrix: ConstraintMatrix) -> List(Bottleneck) {
   matrix.bottlenecks
 }
 
-/// Generate markdown report of the constraint matrix
-/// dev_deps is the set of package names that are dev-dependencies
+/// Generate markdown report of the constraint matrix.
+///
+/// Produces a formatted markdown string showing the constraint matrix,
+/// bottleneck analysis, and what-if suggestions.
+///
+/// ## Arguments
+///
+/// - `matrix`: The constraint matrix to report on
+/// - `dev_deps`: Set of dev dependency names (for marking in output)
+///
+/// ## Returns
+///
+/// Markdown-formatted string suitable for writing to a file.
+///
+/// ## Example
+///
+/// ```gleam
+/// let report = constraint_matrix.generate_report(matrix, dev_deps)
+/// simplifile.write("CONSTRAINT_ANALYSIS.md", report)
+/// ```
 pub fn generate_report(
   matrix: ConstraintMatrix,
   dev_deps: Set(String),
@@ -506,13 +680,13 @@ pub fn generate_report(
   build_report_string(header, separator, rows, bottleneck_lines, what_if_lines)
 }
 
-/// Build the separator line for the table
+/// Build the separator line for the table.
 fn build_separator(shared_deps_list: List(String)) -> String {
   let column_separators = build_column_separators(shared_deps_list, [])
   "|-------------------|" <> string.join(column_separators, "|") <> "|"
 }
 
-/// Build column separator strings
+/// Build column separator strings.
 fn build_column_separators(
   remaining: List(String),
   accumulator: List(String),
@@ -523,7 +697,7 @@ fn build_column_separators(
   }
 }
 
-/// Build rows for all packages
+/// Build rows for all packages.
 fn build_package_rows(
   packages: List(PackageConstraints),
   shared_deps_list: List(String),
@@ -532,7 +706,7 @@ fn build_package_rows(
   build_package_rows_loop(packages, shared_deps_list, dev_deps, [])
 }
 
-/// Loop helper for building package rows
+/// Loop helper for building package rows.
 fn build_package_rows_loop(
   remaining: List(PackageConstraints),
   shared_deps_list: List(String),
@@ -548,7 +722,7 @@ fn build_package_rows_loop(
   }
 }
 
-/// Build a single package row
+/// Build a single package row.
 fn build_single_package_row(
   package: PackageConstraints,
   shared_deps_list: List(String),
@@ -569,7 +743,7 @@ fn build_single_package_row(
   "| " <> package_label <> " | " <> string.join(cells, " | ") <> " |"
 }
 
-/// Build cells for a row
+/// Build cells for a row.
 fn build_row_cells(
   requirements: List(Requirement),
   remaining_deps: List(String),
@@ -584,7 +758,7 @@ fn build_row_cells(
   }
 }
 
-/// Build a cell for a specific dependency
+/// Build a cell for a specific dependency.
 fn build_cell_for_dependency(
   requirements: List(Requirement),
   dependency_name: String,
@@ -595,12 +769,12 @@ fn build_cell_for_dependency(
   }
 }
 
-/// Build bottleneck description lines
+/// Build bottleneck description lines.
 fn build_bottleneck_lines(bottlenecks: List(Bottleneck)) -> List(String) {
   build_bottleneck_lines_loop(bottlenecks, [])
 }
 
-/// Loop helper for building bottleneck lines
+/// Loop helper for building bottleneck lines.
 fn build_bottleneck_lines_loop(
   remaining: List(Bottleneck),
   accumulator: List(String),
@@ -621,12 +795,12 @@ fn build_bottleneck_lines_loop(
   }
 }
 
-/// Generate what-if analysis - suggest ways to widen compatibility
+/// Generate what-if analysis - suggest ways to widen compatibility.
 fn generate_what_if_analysis(bottlenecks: List(Bottleneck)) -> List(String) {
   generate_what_if_analysis_loop(bottlenecks, [])
 }
 
-/// Loop helper for what-if analysis
+/// Loop helper for what-if analysis.
 fn generate_what_if_analysis_loop(
   remaining: List(Bottleneck),
   accumulator: List(String),
@@ -644,7 +818,7 @@ fn generate_what_if_analysis_loop(
   }
 }
 
-/// Format a single what-if analysis line
+/// Format a single what-if analysis line.
 fn format_what_if_line(bottleneck: Bottleneck) -> Result(String, Nil) {
   case bottleneck.could_be_lowered_to, bottleneck.if_you_loosen {
     Some(lower_version), [_, ..] as packages ->
@@ -660,7 +834,7 @@ fn format_what_if_line(bottleneck: Bottleneck) -> Result(String, Nil) {
   }
 }
 
-/// Build the complete report string
+/// Build the complete report string.
 fn build_report_string(
   header: String,
   separator: String,
@@ -706,7 +880,7 @@ fn build_report_string(
   |> string.join("\n")
 }
 
-/// Format a constraint for display (shorten it)
+/// Format a constraint for display (shorten it).
 fn format_constraint(constraint: String) -> String {
   let trimmed = string.trim(constraint)
 
@@ -717,14 +891,41 @@ fn format_constraint(constraint: String) -> String {
   }
 }
 
-/// Print the constraint matrix to stdout
+/// Print the constraint matrix to stdout.
+///
+/// Generates and prints the report. Useful for debugging.
+///
+/// ## Arguments
+///
+/// - `matrix`: The constraint matrix to print
+/// - `dev_deps`: Set of dev dependency names
 pub fn print_matrix(matrix: ConstraintMatrix, dev_deps: Set(String)) -> Nil {
   let report = generate_report(matrix, dev_deps)
   io.println("\n" <> report)
 }
 
-/// Get the theoretical minimum versions for each package based on bottleneck analysis
-/// Returns a dict mapping package name to its minimum required version
+/// Get the theoretical minimum versions based on bottleneck analysis.
+///
+/// Returns a dictionary mapping each dependency to its theoretical minimum
+/// version (the highest minimum required by any package).
+///
+/// ## Arguments
+///
+/// - `matrix`: The constraint matrix
+///
+/// ## Returns
+///
+/// Dict mapping package names to minimum versions.
+///
+/// ## Example
+///
+/// ```gleam
+/// let minimums = constraint_matrix.get_theoretical_minimums(matrix)
+/// case dict.get(minimums, "gleam_stdlib") {
+///   Ok(minimum_version) -> io.println("Minimum: " <> version.to_string(minimum_version))
+///   Error(_) -> io.println("No minimum found")
+/// }
+/// ```
 pub fn get_theoretical_minimums(
   matrix: ConstraintMatrix,
 ) -> Dict(String, Version) {
@@ -732,7 +933,7 @@ pub fn get_theoretical_minimums(
   build_minimums_dict(bottlenecks, dict.new())
 }
 
-/// Build a dict of minimum versions from bottlenecks
+/// Build a dict of minimum versions from bottlenecks.
 fn build_minimums_dict(
   remaining: List(Bottleneck),
   accumulator: Dict(String, Version),
@@ -751,7 +952,28 @@ fn build_minimums_dict(
   }
 }
 
-/// Filter a list of versions to only those >= the theoretical minimum
+/// Filter versions to only those at or above the theoretical minimum.
+///
+/// Uses the bottleneck analysis to skip versions that can't possibly work
+/// because they're below what other packages require.
+///
+/// ## Arguments
+///
+/// - `package_name`: The package to filter versions for
+/// - `versions`: List of available versions
+/// - `minimums`: Theoretical minimums from `get_theoretical_minimums`
+///
+/// ## Returns
+///
+/// Filtered list containing only viable versions.
+///
+/// ## Example
+///
+/// ```gleam
+/// let minimums = constraint_matrix.get_theoretical_minimums(matrix)
+/// let viable = constraint_matrix.filter_viable_versions("gleam_stdlib", all_versions, minimums)
+/// // viable now contains only versions >= theoretical minimum
+/// ```
 pub fn filter_viable_versions(
   package_name: String,
   versions: List(Version),
@@ -765,7 +987,7 @@ pub fn filter_viable_versions(
   }
 }
 
-/// Filter versions to those >= minimum
+/// Filter versions to those >= minimum.
 fn filter_versions_by_minimum(
   remaining: List(Version),
   minimum_version: Version,

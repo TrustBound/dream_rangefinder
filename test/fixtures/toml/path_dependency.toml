@@ -1,0 +1,5 @@
+name = "test_project"
+
+[dependencies]
+local_lib = { path = "../local_lib" }
+

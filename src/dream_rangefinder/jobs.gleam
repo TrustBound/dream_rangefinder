@@ -1,10 +1,41 @@
 //// Test job creation and filtering for dependency analysis.
 ////
-//// This module provides the `DependencyTestJob` type and functions to create
-//// and filter test jobs. Jobs represent units of work for testing whether
-//// specific dependency versions are compatible.
+//// This module provides types and functions to create and filter test jobs.
+//// A test job represents a unit of work: testing whether specific versions
+//// of a dependency are compatible with the project.
 ////
-//// All functions are pure and return structured data without I/O.
+//// ## Pipeline
+////
+//// The typical workflow is:
+////
+//// 1. Fetch versions from Hex using `fetch_versions`
+//// 2. Prepare jobs using `prepare_test_jobs`
+//// 3. Filter jobs based on configuration using `filter_excluded`, etc.
+//// 4. Execute jobs via the tester module
+////
+//// ## Example
+////
+//// ```gleam
+//// import dream_rangefinder/jobs
+//// import dream_rangefinder/toml_parser
+////
+//// // Parse gleam.toml
+//// let assert Ok(parsed) = toml_parser.parse_file("./gleam.toml")
+//// let dependencies = toml_parser.filter_hex_dependencies(parsed.dependencies)
+//// let package_names = list.map(dependencies, toml_parser.get_name)
+////
+//// // Fetch versions with rate limiting
+//// let app_config = config.default()
+//// let fetch_results = jobs.fetch_versions(package_names, app_config)
+////
+//// // Create test jobs
+//// let test_jobs = jobs.prepare_test_jobs(dependencies, fetch_results, current_versions)
+////
+//// // Filter out excluded packages
+//// let filtered = jobs.filter_excluded(test_jobs, ["some_package"])
+//// ```
+////
+//// All functions in this module are pure and return structured data without I/O.
 
 import dream_rangefinder/config.{type Config}
 import dream_rangefinder/hex_client.{type HexError, type HexResult}
@@ -18,39 +49,86 @@ import gleam/result
 import gleam/set.{type Set}
 
 /// Information needed to test a single dependency.
+///
+/// Represents a unit of work for testing whether specific versions
+/// of a dependency are compatible with the project.
+///
+/// ## Fields
+///
+/// - `package_name`: The name of the package to test
+/// - `constraint`: Current version constraint from gleam.toml
+/// - `versions`: List of available versions to test
+/// - `current_version`: The version currently resolved (for optimization)
+///
+/// ## Example
+///
+/// ```gleam
+/// DependencyTestJob(
+///   package_name: "gleam_stdlib",
+///   constraint: ">= 0.34.0",
+///   versions: [Version(0, 34, 0), Version(0, 35, 0), Version(0, 36, 0)],
+///   current_version: Some(Version(0, 36, 0)),
+/// )
+/// ```
 pub type DependencyTestJob {
   DependencyTestJob(
-    /// Package name.
+    /// Package name on hex.pm.
     package_name: String,
-    /// Current constraint from gleam.toml.
+    /// Current version constraint from gleam.toml.
     constraint: String,
-    /// Available versions to test.
+    /// Available versions to test (from Hex).
     versions: List(Version),
-    /// Currently resolved version (if known).
+    /// Currently resolved version (used to optimize binary search).
     current_version: Option(Version),
   )
 }
 
-/// Result of fetching versions for multiple packages.
+/// Result of fetching versions for a single package.
+///
+/// Wraps the Hex client result with the package name for tracking.
+///
+/// ## Fields
+///
+/// - `package_name`: The package that was fetched
+/// - `result`: The fetch result (success or error)
 pub type FetchResult {
   FetchResult(
-    /// Package name.
+    /// The name of the package.
     package_name: String,
-    /// Result of the fetch.
+    /// The result of fetching versions.
     result: Result(HexResult, HexError),
   )
 }
 
 /// Fetch versions for packages sequentially with delays to avoid rate limiting.
 ///
-/// Returns a list of results for each package. Does not print progress;
-/// the CLI handles that.
+/// Fetches versions for each package in the list, with a configurable delay
+/// between requests to avoid hitting Hex.pm rate limits.
+///
+/// ## Arguments
+///
+/// - `package_names`: List of package names to fetch versions for
+/// - `app_config`: Configuration containing rate limit settings
+///
+/// ## Returns
+///
+/// A list of `FetchResult` for each package, in the same order as the input.
 ///
 /// ## Example
 ///
 /// ```gleam
 /// let config = config.default()
 /// let results = jobs.fetch_versions(["gleam_stdlib", "gleam_json"], config)
+///
+/// list.each(results, fn(fetch_result) {
+///   case fetch_result.result {
+///     Ok(hex_result) -> {
+///       io.println(fetch_result.package_name <> ": " <>
+///         int.to_string(list.length(hex_result.versions)) <> " versions")
+///     }
+///     Error(_) -> io.println(fetch_result.package_name <> ": fetch failed")
+///   }
+/// })
 /// ```
 pub fn fetch_versions(
   package_names: List(String),
@@ -84,12 +162,29 @@ fn fetch_versions_loop(
 
 /// Prepare test jobs from dependencies and fetched versions.
 ///
-/// Filters to only Hex dependencies and matches them with their fetched versions.
+/// Matches dependencies from gleam.toml with their fetched version lists
+/// and creates test jobs. Only Hex dependencies are included; Git and
+/// path dependencies are filtered out.
+///
+/// ## Arguments
+///
+/// - `dependencies`: List of dependencies from gleam.toml
+/// - `fetch_results`: Results from `fetch_versions`
+/// - `current_versions`: Map of package names to their currently resolved versions
+///
+/// ## Returns
+///
+/// A list of `DependencyTestJob` ready for testing.
 ///
 /// ## Example
 ///
 /// ```gleam
-/// let test_jobs = jobs.prepare_test_jobs(dependencies, fetch_results, current_versions)
+/// let test_jobs = jobs.prepare_test_jobs(
+///   dependencies,
+///   fetch_results,
+///   current_versions,
+/// )
+/// // test_jobs now contains jobs for each Hex dependency
 /// ```
 pub fn prepare_test_jobs(
   dependencies: List(Dependency),
@@ -172,6 +267,24 @@ fn result_to_option(r: Result(a, b)) -> Option(a) {
 }
 
 /// Filter jobs to exclude specific packages.
+///
+/// Removes test jobs for packages that should be excluded from analysis.
+///
+/// ## Arguments
+///
+/// - `jobs`: List of test jobs to filter
+/// - `excluded`: List of package names to exclude
+///
+/// ## Returns
+///
+/// A new list with the excluded packages removed.
+///
+/// ## Example
+///
+/// ```gleam
+/// let filtered = jobs.filter_excluded(all_jobs, ["gleeunit", "birdie"])
+/// // filtered now excludes test framework packages
+/// ```
 pub fn filter_excluded(
   jobs: List(DependencyTestJob),
   excluded: List(String),
@@ -185,6 +298,24 @@ fn is_not_excluded(excluded_set: Set(String), job: DependencyTestJob) -> Bool {
 }
 
 /// Filter jobs to only include dev dependencies.
+///
+/// Keeps only packages that are in the dev-dependencies set.
+///
+/// ## Arguments
+///
+/// - `jobs`: List of test jobs to filter
+/// - `dev_dependencies`: Set of dev dependency package names
+///
+/// ## Returns
+///
+/// A new list containing only dev dependency jobs.
+///
+/// ## Example
+///
+/// ```gleam
+/// let dev_only = jobs.filter_dev_only(all_jobs, dev_dependency_names)
+/// // dev_only now contains only jobs for dev dependencies
+/// ```
 pub fn filter_dev_only(
   jobs: List(DependencyTestJob),
   dev_dependencies: Set(String),
@@ -200,6 +331,24 @@ fn is_dev_dependency(
 }
 
 /// Filter jobs to exclude dev dependencies.
+///
+/// Removes dev dependencies, keeping only production dependencies.
+///
+/// ## Arguments
+///
+/// - `jobs`: List of test jobs to filter
+/// - `dev_dependencies`: Set of dev dependency package names
+///
+/// ## Returns
+///
+/// A new list containing only production dependency jobs.
+///
+/// ## Example
+///
+/// ```gleam
+/// let prod_only = jobs.filter_exclude_dev(all_jobs, dev_dependency_names)
+/// // prod_only now contains only production dependencies
+/// ```
 pub fn filter_exclude_dev(
   jobs: List(DependencyTestJob),
   dev_dependencies: Set(String),
@@ -215,6 +364,23 @@ fn is_not_dev_dependency(
 }
 
 /// Count total versions across all jobs.
+///
+/// Useful for progress reporting and estimating test duration.
+///
+/// ## Arguments
+///
+/// - `jobs`: List of test jobs
+///
+/// ## Returns
+///
+/// The total number of versions across all jobs.
+///
+/// ## Example
+///
+/// ```gleam
+/// let total = jobs.count_total_versions(test_jobs)
+/// io.println("Testing " <> int.to_string(total) <> " total versions")
+/// ```
 pub fn count_total_versions(jobs: List(DependencyTestJob)) -> Int {
   list.fold(jobs, 0, add_job_version_count)
 }
@@ -222,4 +388,3 @@ pub fn count_total_versions(jobs: List(DependencyTestJob)) -> Int {
 fn add_job_version_count(accumulator: Int, job: DependencyTestJob) -> Int {
   accumulator + list.length(job.versions)
 }
-

@@ -1,33 +1,96 @@
-//// CLI entry point for dream_rangefinder.
+//// Command-line interface for Dream Rangefinder.
 ////
-//// This module handles command-line argument parsing and orchestrates
-//// the analysis, providing progress output to the user.
+//// This module provides the CLI entry point for running Dream Rangefinder
+//// as a command-line tool. It handles argument parsing, progress display,
+//// and file output, acting as a thin wrapper around the core library API.
+////
+//// ## Installation
+////
+//// Add Dream Rangefinder as a dev dependency:
+////
+//// ```bash
+//// gleam add --dev dream_rangefinder
+//// ```
 ////
 //// ## Usage
 ////
+//// Run analysis with default settings:
+////
+//// ```bash
+//// gleam run -m dream_rangefinder
 //// ```
-//// gleam run -m dream_rangefinder [OPTIONS]
 ////
-//// Options:
-////   --help, -h                Show help
-////   --version, -v             Show version
-////   --config <path>           Path to compatibility.toml
-////   --project <path>          Path to project (default: .)
-////   --compatibility-file <p>  Output path for COMPATIBILITY.md
-////   --report-file <path>      Output path for COMPATIBILITY_REPORT.md
-////   --matrix-file <path>      Output path for CONSTRAINT_ANALYSIS.md
-////   --include-dev-deps        Include dev dependencies
-////   --exclude <package>       Exclude package (repeatable)
-////   --test-command <cmd>      Test command (repeatable)
-////   --resolve-only            Only verify resolution, skip tests
-////   --rate-limit-delay <ms>   Delay between API calls
-////   --retry-delay <ms>        Delay before retry on rate limit
-////   --max-retries <n>         Max retries on rate limit
-////   --strict                  Exit non-zero on issues
+//// Generate a configuration template:
 ////
-//// Commands:
-////   (default)                 Run analysis
-////   init                      Create compatibility.toml template
+//// ```bash
+//// gleam run -m dream_rangefinder init
+//// ```
+////
+//// ## Command-Line Options
+////
+//// ```
+//// OPTIONS:
+////     -h, --help                  Show help message
+////     -v, --version               Show version
+////
+////     --project <path>            Path to project directory (default: .)
+////     --config <path>             Path to compatibility.toml config file
+////
+//// OUTPUT OPTIONS:
+////     --compatibility-file <path> Output path for COMPATIBILITY.md
+////     --report-file <path>        Output path for COMPATIBILITY_REPORT.md
+////     --matrix-file <path>        Output path for CONSTRAINT_ANALYSIS.md
+////
+//// TESTING OPTIONS:
+////     --include-dev-deps          Include dev dependencies in analysis
+////     --exclude <package>         Exclude package from analysis (repeatable)
+////     --test-command <cmd>        Test command to run (repeatable)
+////     --resolve-only              Only verify resolution, skip tests
+////
+//// API OPTIONS:
+////     --rate-limit-delay <ms>     Delay between API calls (default: 650)
+////     --retry-delay <ms>          Delay before retry on rate limit (default: 61000)
+////     --max-retries <n>           Max retries on rate limit (default: 3)
+////
+//// CI OPTIONS:
+////     --strict                    Exit with code 2 if issues found
+//// ```
+////
+//// ## Exit Codes
+////
+//// - `0`: Success, no issues found
+//// - `1`: Error (invalid arguments, file errors, etc.)
+//// - `2`: Issues found in strict mode (missing ranges, combination test failure)
+////
+//// ## Configuration File
+////
+//// The CLI can read settings from a `compatibility.toml` file. Use `init` to
+//// generate a template. CLI flags override config file values.
+////
+//// ## Examples
+////
+//// Include dev dependencies:
+////
+//// ```bash
+//// gleam run -m dream_rangefinder --include-dev-deps
+//// ```
+////
+//// Exclude specific packages:
+////
+//// ```bash
+//// gleam run -m dream_rangefinder --exclude gleeunit --exclude some_other_pkg
+//// ```
+////
+//// Use custom test command:
+////
+//// ```bash
+//// gleam run -m dream_rangefinder --test-command "gleam test -- --only unit"
+//// ```
+////
+//// Run in strict mode for CI:
+////
+//// ```bash
+//// gleam run -m dream_rangefinder --strict
 //// ```
 
 import argv
@@ -43,22 +106,87 @@ import gleam/set as gleam_set
 import gleam/string
 import simplifile
 
-/// CLI exit codes.
+/// Exit code indicating successful execution with no issues.
+///
+/// This code is returned when the analysis completes successfully and
+/// (in strict mode) no compatibility issues were found.
 pub const exit_success = 0
 
+/// Exit code indicating an error occurred.
+///
+/// This code is returned for errors such as:
+/// - Invalid command-line arguments
+/// - Configuration file parse errors
+/// - Project not found
+/// - File I/O errors
+/// - API authentication failures
 pub const exit_error = 1
 
+/// Exit code indicating issues were found in strict mode.
+///
+/// This code is returned only when `--strict` is enabled and the analysis
+/// found compatibility issues such as:
+/// - A package with no compatible range found
+/// - A package with only partial range found
+/// - The combination test of all minimums failed
+///
+/// This exit code allows CI pipelines to detect and fail on compatibility
+/// regressions.
 pub const exit_strict_failure = 2
 
-/// Run the CLI with the given arguments.
+/// Main entry point for the CLI.
 ///
-/// This is the main entry point called by `gleam run -m dream_rangefinder`.
+/// This function is called when running `gleam run -m dream_rangefinder`.
+/// It loads command-line arguments from the system and delegates to `run`.
+///
+/// ## Behavior
+///
+/// 1. Loads arguments from `argv`
+/// 2. Parses arguments to determine the command
+/// 3. Executes the appropriate action (help, version, init, or analysis)
+/// 4. Exits with an appropriate exit code
+///
+/// ## Side Effects
+///
+/// - Prints progress and results to stdout
+/// - Writes report files to disk
+/// - May exit the process with a non-zero code on errors
 pub fn main() -> Nil {
   let args = argv.load().arguments
   run(args)
 }
 
-/// Run the CLI with explicit arguments (for testing).
+/// Runs the CLI with explicit arguments.
+///
+/// This function is useful for testing the CLI without actually invoking it
+/// from the command line. It accepts the same arguments that would be passed
+/// on the command line.
+///
+/// ## Parameters
+///
+/// - `args`: List of command-line arguments (excluding the program name)
+///
+/// ## Example
+///
+/// ```gleam
+/// // Equivalent to: gleam run -m dream_rangefinder --strict
+/// cli.run(["--strict"])
+///
+/// // Equivalent to: gleam run -m dream_rangefinder init
+/// cli.run(["init"])
+///
+/// // Equivalent to: gleam run -m dream_rangefinder --help
+/// cli.run(["--help"])
+/// ```
+///
+/// ## Behavior
+///
+/// The function parses the arguments and executes one of:
+/// - `ShowHelp`: Prints help text and returns
+/// - `ShowVersion`: Prints version and returns
+/// - `Init`: Creates a `compatibility.toml` template
+/// - `RunAnalysis`: Runs the full compatibility analysis
+/// - `ParseError`: Prints error message and exits with code 1
 pub fn run(args: List(String)) -> Nil {
   case parse_args(args) {
     ShowHelp -> print_help()

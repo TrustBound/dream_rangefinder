@@ -1,0 +1,5 @@
+[output]
+compatibility_file = "CUSTOM.md"
+
+[testing]
+include_dev_deps = true

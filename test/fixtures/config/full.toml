@@ -1,0 +1,24 @@
+[output]
+compatibility_file = "COMPAT.md"
+report_file = "REPORT.md"
+matrix_file = "MATRIX.md"
+
+[testing]
+include_dev_deps = true
+exclude = ["gleam_otp", "gleam_erlang"]
+test_commands = ["gleam build", "gleam test"]
+resolve_only = true
+
+[testing.minimum_versions]
+gleam_stdlib = "0.34.0"
+
+[testing.maximum_versions]
+gleam_json = "2.5.0"
+
+[api]
+rate_limit_delay_ms = 1000
+retry_delay_ms = 30000
+max_retries = 5
+
+[ci]
+strict = true

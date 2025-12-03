@@ -1,0 +1,5 @@
+name = "test_project"
+
+[dependencies]
+my_lib = { git = "https://github.com/example/my_lib.git" }
+

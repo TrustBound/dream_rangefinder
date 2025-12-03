@@ -1,4 +1,50 @@
-//// HTTP client for fetching package information from Hex.pm API
+//// HTTP client for fetching package information from the Hex.pm API.
+////
+//// This module provides functions to interact with hex.pm, the Erlang/Elixir
+//// package repository, to fetch package versions and dependency requirements.
+////
+//// ## Authentication
+////
+//// The Hex API requires authentication for reasonable rate limits:
+////
+//// - **Unauthenticated**: 100 requests/minute (too slow for analysis)
+//// - **Authenticated**: 500 requests/minute (5x faster)
+////
+//// Authentication is provided via the `HEX_API_KEY` environment variable:
+////
+//// ```sh
+//// export HEX_API_KEY="your-api-key-here"
+//// gleam run -m dream_rangefinder
+//// ```
+////
+//// To get an API key:
+//// 1. Go to https://hex.pm/settings
+//// 2. Under "API keys", create a new key with `api:read` permission
+////
+//// ## Rate Limiting
+////
+//// When rate limited (HTTP 429), the client automatically:
+//// 1. Waits 61 seconds for the rate limit window to reset
+//// 2. Retries the request (up to 3 attempts)
+//// 3. Returns `RateLimited` error if all retries fail
+////
+//// ## Example
+////
+//// ```gleam
+//// import dream_rangefinder/hex_client
+////
+//// case hex_client.fetch_versions("gleam_stdlib") {
+////   Ok(result) -> {
+////     io.println("Found " <> int.to_string(list.length(result.versions)) <> " versions")
+////   }
+////   Error(hex_client.RateLimited) -> {
+////     io.println("Rate limited by Hex!")
+////   }
+////   Error(error) -> {
+////     // Handle other errors
+////   }
+//// }
+//// ```
 
 import dream_http_client/client
 import dream_rangefinder/version.{type Version}
@@ -15,28 +61,78 @@ import gleam/list
 import gleam/result
 import gleam/string
 
-/// Maximum number of retries for rate-limited requests
+/// Maximum number of retries for rate-limited requests.
 const max_retries = 3
 
-/// Rate limit window is 60 seconds - when we hit rate limit, wait for reset
+/// Rate limit window is 60 seconds - when we hit rate limit, wait for reset.
 const rate_limit_wait_ms = 61_000
 
-/// Result of fetching versions from Hex
+/// Result of fetching versions from Hex.
+///
+/// Contains the package name and all available (non-retired) versions.
+///
+/// ## Fields
+///
+/// - `package_name`: The name of the package
+/// - `versions`: List of available versions, sorted ascending
+///
+/// ## Example
+///
+/// ```gleam
+/// case hex_client.fetch_versions("gleam_stdlib") {
+///   Ok(result) -> {
+///     io.println("Package: " <> result.package_name)
+///     list.each(result.versions, fn(version) {
+///       io.println("  " <> version.to_string(version))
+///     })
+///   }
+///   Error(_) -> Nil
+/// }
+/// ```
 pub type HexResult {
   HexResult(package_name: String, versions: List(Version))
 }
 
-/// Error from Hex API
+/// Errors that can occur when interacting with the Hex API.
+///
+/// ## Variants
+///
+/// - `RequestError`: Network or HTTP error
+/// - `ParseError`: Failed to parse API response JSON
+/// - `NotFound`: Package doesn't exist on Hex
+/// - `RateLimited`: Hit rate limit and all retries exhausted
+/// - `NotAuthenticated`: Missing HEX_API_KEY environment variable
 pub type HexError {
+  /// Network or HTTP error during the request.
   RequestError(String)
+  /// Failed to parse the JSON response from Hex.
   ParseError(String)
+  /// Package not found on Hex.pm.
   NotFound(String)
+  /// Rate limit exceeded after all retry attempts.
   RateLimited
+  /// HEX_API_KEY environment variable not set.
   NotAuthenticated(String)
 }
 
-/// Check for Hex API authentication
-/// Returns the API key if found, or an error explaining how to authenticate
+/// Check for Hex API authentication.
+///
+/// Reads the `HEX_API_KEY` environment variable. This is required for
+/// reasonable rate limits when analyzing dependencies.
+///
+/// ## Returns
+///
+/// - `Ok(api_key)`: The API key to use for authentication
+/// - `Error(message)`: Detailed instructions on how to set up authentication
+///
+/// ## Example
+///
+/// ```gleam
+/// case hex_client.check_authentication() {
+///   Ok(key) -> io.println("Authenticated!")
+///   Error(message) -> io.println(message)
+/// }
+/// ```
 pub fn check_authentication() -> Result(String, String) {
   // Check HEX_API_KEY environment variable (this is the recommended way)
   case envoy.get("HEX_API_KEY") {
@@ -71,7 +167,41 @@ pub fn check_authentication() -> Result(String, String) {
   }
 }
 
-/// Fetch all available versions for a package from Hex.pm (with retries)
+/// Fetch all available versions for a package from Hex.pm.
+///
+/// This function:
+/// 1. Verifies HEX_API_KEY authentication
+/// 2. Fetches the package info from Hex.pm API
+/// 3. Filters out retired versions
+/// 4. Returns versions sorted in ascending order
+///
+/// Automatically retries on rate limit errors (up to 3 times with 61s waits).
+///
+/// ## Arguments
+///
+/// - `package_name`: The name of the package on hex.pm
+///
+/// ## Returns
+///
+/// - `Ok(HexResult)`: Package info with list of available versions
+/// - `Error(HexError)`: What went wrong
+///
+/// ## Example
+///
+/// ```gleam
+/// case hex_client.fetch_versions("gleam_json") {
+///   Ok(result) -> {
+///     // result.versions is sorted ascending (oldest first)
+///     let newest = list.last(result.versions)
+///   }
+///   Error(hex_client.NotFound(_)) -> {
+///     io.println("Package not found!")
+///   }
+///   Error(_) -> {
+///     io.println("Failed to fetch")
+///   }
+/// }
+/// ```
 pub fn fetch_versions(package_name: String) -> Result(HexResult, HexError) {
   case check_authentication() {
     Ok(api_key) -> fetch_versions_authenticated(package_name, api_key)
@@ -79,7 +209,7 @@ pub fn fetch_versions(package_name: String) -> Result(HexResult, HexError) {
   }
 }
 
-/// Fetch versions with authentication
+/// Fetch versions with authentication.
 fn fetch_versions_authenticated(
   package_name: String,
   api_key: String,
@@ -87,7 +217,7 @@ fn fetch_versions_authenticated(
   fetch_versions_with_retry(package_name, api_key, 0)
 }
 
-/// Internal: fetch with retry logic
+/// Internal: fetch with retry logic.
 fn fetch_versions_with_retry(
   package_name: String,
   api_key: String,
@@ -143,12 +273,12 @@ fn fetch_versions_with_retry(
   }
 }
 
-/// A release from Hex API
+/// A release from Hex API.
 type HexRelease {
   HexRelease(version: String, retired: Bool)
 }
 
-/// Parse the JSON response from Hex API, filtering out retired versions
+/// Parse the JSON response from Hex API, filtering out retired versions.
 fn parse_hex_response(
   package_name: String,
   body: String,
@@ -188,7 +318,7 @@ fn parse_hex_response(
   }
 }
 
-/// Parse a single release from dynamic data
+/// Parse a single release from dynamic data.
 fn parse_single_release(dyn: dynamic.Dynamic) -> Result(HexRelease, Nil) {
   // Get the version string
   let version_decoder = decode.at(["version"], decode.string)
@@ -214,7 +344,7 @@ fn parse_single_release(dyn: dynamic.Dynamic) -> Result(HexRelease, Nil) {
   }
 }
 
-/// Filter releases to only non-retired ones
+/// Filter releases to only non-retired ones.
 fn filter_non_retired_releases(
   remaining: List(HexRelease),
   accumulator: List(HexRelease),
@@ -232,7 +362,7 @@ fn filter_non_retired_releases(
   }
 }
 
-/// Extract version objects from releases
+/// Extract version objects from releases.
 fn extract_versions_from_releases(
   accumulator: List(Version),
   remaining: List(HexRelease),
@@ -250,14 +380,39 @@ fn extract_versions_from_releases(
   }
 }
 
-/// Fetch versions for multiple packages
+/// Fetch versions for multiple packages.
+///
+/// Fetches versions for each package in sequence. Suitable for batch operations
+/// but note that it doesn't add delays between requests (use `jobs.fetch_versions`
+/// for rate-limited batch fetching).
+///
+/// ## Arguments
+///
+/// - `package_names`: List of package names to fetch
+///
+/// ## Returns
+///
+/// A list of tuples containing the package name and its fetch result.
+///
+/// ## Example
+///
+/// ```gleam
+/// let results = hex_client.fetch_all_versions(["gleam_stdlib", "gleam_json"])
+/// list.each(results, fn(result) {
+///   let #(name, fetch_result) = result
+///   case fetch_result {
+///     Ok(hex_result) -> io.println(name <> ": " <> int.to_string(list.length(hex_result.versions)))
+///     Error(_) -> io.println(name <> ": failed")
+///   }
+/// })
+/// ```
 pub fn fetch_all_versions(
   package_names: List(String),
 ) -> List(#(String, Result(HexResult, HexError))) {
   fetch_all_versions_loop(package_names, [])
 }
 
-/// Loop helper for fetching all versions
+/// Loop helper for fetching all versions.
 fn fetch_all_versions_loop(
   remaining: List(String),
   accumulator: List(#(String, Result(HexResult, HexError))),
@@ -272,17 +427,77 @@ fn fetch_all_versions_loop(
   }
 }
 
-/// Helper to get just the version list from a HexResult
+/// Helper to get just the version list from a HexResult.
+///
+/// ## Arguments
+///
+/// - `result`: The HexResult to extract versions from
+///
+/// ## Returns
+///
+/// The list of versions.
+///
+/// ## Example
+///
+/// ```gleam
+/// case hex_client.fetch_versions("gleam_stdlib") {
+///   Ok(result) -> {
+///     let versions = hex_client.get_versions(result)
+///     // Use versions...
+///   }
+///   Error(_) -> []
+/// }
+/// ```
 pub fn get_versions(result: HexResult) -> List(Version) {
   result.versions
 }
 
-/// A dependency requirement from a package release
+/// A dependency requirement from a package release.
+///
+/// Represents what version constraint one package places on another.
+///
+/// ## Fields
+///
+/// - `name`: The name of the required dependency
+/// - `constraint`: The version constraint (e.g., ">= 0.34.0 and < 2.0.0")
+///
+/// ## Example
+///
+/// ```gleam
+/// // If gleam_json 1.0.0 requires gleam_stdlib >= 0.34.0
+/// Requirement(name: "gleam_stdlib", constraint: ">= 0.34.0 and < 2.0.0")
+/// ```
 pub type Requirement {
   Requirement(name: String, constraint: String)
 }
 
-/// Fetch the requirements (dependencies) for a specific package version (with retries)
+/// Fetch the requirements (dependencies) for a specific package version.
+///
+/// This is used to build the constraint matrix - understanding what each
+/// package requires of its dependencies.
+///
+/// ## Arguments
+///
+/// - `package_name`: The package to fetch requirements for
+/// - `package_version`: The specific version to check
+///
+/// ## Returns
+///
+/// - `Ok(requirements)`: List of dependencies this version requires
+/// - `Error(HexError)`: What went wrong
+///
+/// ## Example
+///
+/// ```gleam
+/// case hex_client.fetch_requirements("gleam_json", Version(1, 0, 0)) {
+///   Ok(requirements) -> {
+///     list.each(requirements, fn(requirement) {
+///       io.println(requirement.name <> ": " <> requirement.constraint)
+///     })
+///   }
+///   Error(_) -> io.println("Failed to fetch requirements")
+/// }
+/// ```
 pub fn fetch_requirements(
   package_name: String,
   package_version: Version,
@@ -294,7 +509,7 @@ pub fn fetch_requirements(
   }
 }
 
-/// Fetch requirements with authentication
+/// Fetch requirements with authentication.
 fn fetch_requirements_authenticated(
   package_name: String,
   package_version: Version,
@@ -303,7 +518,7 @@ fn fetch_requirements_authenticated(
   fetch_requirements_with_retry(package_name, package_version, api_key, 0)
 }
 
-/// Internal: fetch requirements with retry logic
+/// Internal: fetch requirements with retry logic.
 fn fetch_requirements_with_retry(
   package_name: String,
   package_version: Version,
@@ -372,7 +587,7 @@ fn fetch_requirements_with_retry(
   }
 }
 
-/// Parse the requirements from a release response
+/// Parse the requirements from a release response.
 fn parse_requirements_response(
   body: String,
 ) -> Result(List(Requirement), HexError) {
@@ -397,7 +612,7 @@ fn parse_requirements_response(
   }
 }
 
-/// Convert dict entries to Requirement types
+/// Convert dict entries to Requirement types.
 fn convert_dict_entries_to_requirements(
   remaining: List(#(String, String)),
   accumulator: List(Requirement),
@@ -412,7 +627,33 @@ fn convert_dict_entries_to_requirements(
   }
 }
 
-/// Extract the minimum version from a constraint string like ">= 1.0.0 and < 2.0.0"
+/// Extract the minimum version from a constraint string.
+///
+/// Parses common constraint formats to extract the minimum required version:
+///
+/// - `">= 1.0.0"` → `Ok(Version(1, 0, 0))`
+/// - `">= 1.0.0 and < 2.0.0"` → `Ok(Version(1, 0, 0))`
+/// - `"~> 1.0"` → `Ok(Version(1, 0, 0))`
+/// - `"== 1.0.0"` → `Ok(Version(1, 0, 0))`
+///
+/// ## Arguments
+///
+/// - `constraint`: The version constraint string from a package
+///
+/// ## Returns
+///
+/// - `Ok(Version)`: The extracted minimum version
+/// - `Error(String)`: Could not parse the constraint format
+///
+/// ## Example
+///
+/// ```gleam
+/// hex_client.extract_minimum_version(">= 0.34.0 and < 1.0.0")
+/// // -> Ok(Version(0, 34, 0))
+///
+/// hex_client.extract_minimum_version("~> 2.0")
+/// // -> Ok(Version(2, 0, 0))
+/// ```
 pub fn extract_minimum_version(constraint: String) -> Result(Version, String) {
   // Look for patterns like ">= X.Y.Z" or "~> X.Y"
   let trimmed = string.trim(constraint)

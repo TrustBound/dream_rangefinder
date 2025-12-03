@@ -1,0 +1,6 @@
+[testing.minimum_versions]
+gleam_stdlib = "0.30.0"
+gleam_json = "1.0.0"
+
+[testing.maximum_versions]
+gleam_http = "4.0.0"

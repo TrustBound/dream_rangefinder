@@ -1,0 +1,8 @@
+name = "test_project"
+
+[dependencies]
+gleam_stdlib = ">= 0.34.0"
+git_dep = { git = "https://github.com/example/git.git" }
+path_dep = { path = "./local" }
+table_dep = { version = ">= 1.0.0" }
+

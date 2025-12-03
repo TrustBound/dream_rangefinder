@@ -1,4 +1,25 @@
-//// Binary search tester for finding compatible version ranges
+//// Binary search tester for finding compatible version ranges.
+////
+//// This module provides the core testing functionality for Dream Rangefinder.
+//// It uses binary search algorithms to efficiently find the lowest and highest
+//// compatible versions of each dependency, minimizing the number of tests needed.
+////
+//// ## How It Works
+////
+//// The tester modifies the project's `gleam.toml` to pin a specific version of
+//// a dependency, then runs `gleam deps download` to verify resolution and
+//// `gleam test` to verify compatibility. After each test, the original files
+//// are restored.
+////
+//// ## Rate Limiting
+////
+//// The tester automatically handles Hex.pm rate limiting by detecting rate limit
+//// errors and waiting for the rate limit window to reset before retrying.
+////
+//// ## Caching
+////
+//// Test results are cached to avoid redundant tests when both the lowest and
+//// highest compatible version searches test the same version.
 
 import dream_rangefinder/version.{type Version}
 import gleam/dict.{type Dict}
@@ -19,7 +40,39 @@ const max_rate_limit_retries = 3
 /// Wait time when rate limited (61 seconds to reset the minute window)
 const rate_limit_wait_ms = 61_000
 
-/// Result of testing a dependency's version range
+/// The result of testing a dependency's complete version range.
+///
+/// After testing a dependency, this type captures the discovered compatible
+/// range including both the lowest and highest versions that passed all tests.
+///
+/// ## Fields
+///
+/// - `package_name`: The name of the package that was tested (e.g., "gleam_json")
+/// - `current_constraint`: The original version constraint from `gleam.toml`
+///   (e.g., ">= 1.0.0 and < 2.0.0")
+/// - `lowest_compatible`: The lowest version that passed tests, if found.
+///   Includes the resolved dependency versions at that point.
+/// - `highest_compatible`: The highest version that passed tests, if found.
+///   Includes the resolved dependency versions at that point.
+///
+/// ## Example
+///
+/// A successful test might produce:
+///
+/// ```gleam
+/// TestResult(
+///   package_name: "gleam_json",
+///   current_constraint: ">= 1.0.0",
+///   lowest_compatible: Some(VersionTestResult(
+///     version: Version(1, 0, 0),
+///     resolved_deps: dict.from_list([#("gleam_stdlib", "0.34.0")]),
+///   )),
+///   highest_compatible: Some(VersionTestResult(
+///     version: Version(2, 3, 0),
+///     resolved_deps: dict.from_list([#("gleam_stdlib", "0.44.0")]),
+///   )),
+/// )
+/// ```
 pub type TestResult {
   TestResult(
     package_name: String,
@@ -29,18 +82,98 @@ pub type TestResult {
   )
 }
 
-/// Result of testing a specific version, including resolved deps
+/// The result of testing a specific version, including all resolved dependencies.
+///
+/// When a version passes both dependency resolution and tests, this type captures
+/// not just which version was tested, but also what versions of all other
+/// dependencies were resolved to make it work.
+///
+/// ## Fields
+///
+/// - `version`: The exact version that was tested and passed
+/// - `resolved_deps`: A dictionary mapping package names to the versions that
+///   were resolved when testing this version. This is useful for understanding
+///   what dependency combination was actually tested.
+///
+/// ## Why Include Resolved Dependencies?
+///
+/// When you pin one dependency to a specific version, the resolver may choose
+/// different versions of other dependencies to satisfy all constraints. Recording
+/// these resolved versions helps maintainers understand:
+///
+/// - What actual combination was tested
+/// - How pinning one dependency affects others
+/// - Whether the lowest compatible combination uses much older transitive deps
 pub type VersionTestResult {
   VersionTestResult(version: Version, resolved_deps: Dict(String, String))
 }
 
-/// Result of a failed resolution attempt
+/// Information about a failed resolution attempt.
+///
+/// When dependency resolution fails (the versions cannot be satisfied together),
+/// this type captures which version was attempted and what error message was
+/// returned by the resolver.
+///
+/// ## Fields
+///
+/// - `version`: The version that was attempted but failed to resolve
+/// - `error_message`: The error message from `gleam deps download`, which
+///   typically explains which constraints could not be satisfied
+///
+/// ## Note
+///
+/// This type is primarily used internally for diagnostics. Most callers will
+/// only see `Error(Nil)` when a version fails, with detailed error messages
+/// printed to the console during testing.
 pub type ResolutionFailure {
   ResolutionFailure(version: Version, error_message: String)
 }
 
-/// Test a single version by modifying gleam.toml and running gleam test
-/// Pins only the package under test, opens all other deps
+/// Tests a single version of a dependency by modifying `gleam.toml` and running tests.
+///
+/// This is the core testing function that verifies whether a specific version of a
+/// dependency is compatible with the project. It performs the following steps:
+///
+/// 1. **Modify gleam.toml**: Pins the target package to the exact version being tested,
+///    while opening all other dependencies to `>= 0.0.0` to give the resolver maximum
+///    flexibility.
+///
+/// 2. **Delete manifest.toml**: Forces a fresh dependency resolution.
+///
+/// 3. **Run gleam deps download**: Attempts to resolve all dependencies with the
+///    pinned version. If resolution fails, the version is considered incompatible.
+///
+/// 4. **Run gleam test**: If resolution succeeds, runs the project's test suite.
+///    The version is only considered compatible if tests pass.
+///
+/// 5. **Restore original files**: Always restores `gleam.toml` to its original state,
+///    regardless of whether the test passed or failed.
+///
+/// ## Rate Limiting
+///
+/// If Hex.pm returns a rate limit error, this function will automatically wait
+/// for the rate limit window to reset (61 seconds) and retry up to 3 times.
+///
+/// ## Parameters
+///
+/// - `project_path`: Path to the project directory containing `gleam.toml`
+/// - `package_name`: Name of the package to test (e.g., "gleam_json")
+/// - `version_to_test`: The specific version to pin and test
+/// - `original_toml`: The original content of `gleam.toml` to restore after testing
+/// - `our_packages`: Set of all package names that are direct dependencies
+///
+/// ## Returns
+///
+/// - `Ok(VersionTestResult)`: If the version resolves and tests pass, returns
+///   the version along with all resolved dependency versions
+/// - `Error(Nil)`: If resolution fails, tests fail, or an error occurs
+///
+/// ## Side Effects
+///
+/// - Modifies `gleam.toml` temporarily (always restored)
+/// - Deletes `manifest.toml` (forces fresh resolution)
+/// - Prints progress messages to stdout
+/// - May sleep for 61+ seconds if rate limited
 pub fn test_version(
   project_path: String,
   package_name: String,
@@ -58,6 +191,20 @@ pub fn test_version(
   )
 }
 
+/// Context for testing a version, passed between helper functions
+type TestContext {
+  TestContext(
+    project_path: String,
+    package_name: String,
+    version_to_test: Version,
+    original_toml: String,
+    our_packages: Set(String),
+    attempt: Int,
+    toml_path: String,
+    manifest_path: String,
+  )
+}
+
 /// Internal: test with retry logic for rate limiting
 fn test_version_with_retry(
   project_path: String,
@@ -67,112 +214,152 @@ fn test_version_with_retry(
   our_packages: Set(String),
   attempt: Int,
 ) -> Result(VersionTestResult, Nil) {
-  let version_str = version.to_string(version_to_test)
-  io.println("  Testing " <> package_name <> " @ " <> version_str <> "...")
+  let version_string = version.to_string(version_to_test)
+  io.println("  Testing " <> package_name <> " @ " <> version_string <> "...")
 
-  // Create modified gleam.toml:
-  // - Pin the package under test to exact version
-  // - Open all other deps to >= 0.0.0
+  let context =
+    TestContext(
+      project_path: project_path,
+      package_name: package_name,
+      version_to_test: version_to_test,
+      original_toml: original_toml,
+      our_packages: our_packages,
+      attempt: attempt,
+      toml_path: project_path <> "/gleam.toml",
+      manifest_path: project_path <> "/manifest.toml",
+    )
+
   let modified_toml =
     modify_toml_open_ranges(
       original_toml,
       package_name,
-      version_str,
+      version_string,
       our_packages,
     )
 
-  // Write modified toml
-  let toml_path = project_path <> "/gleam.toml"
-  let manifest_path = project_path <> "/manifest.toml"
+  write_and_test_version(context, modified_toml)
+}
 
-  case simplifile.write(toml_path, modified_toml) {
-    Ok(_) -> {
-      // Delete manifest.toml to force fresh resolution
-      let _ = simplifile.delete(manifest_path)
-
-      // Run gleam deps download first to resolve deps (with output capture)
-      let #(exit_code, output) = run_deps_download_with_output(project_path)
-
-      case exit_code == 0 {
-        True -> {
-          // Parse manifest to get resolved versions
-          let resolved = parse_manifest(project_path, our_packages)
-
-          // Run gleam test
-          let test_result = run_gleam_test(project_path)
-
-          // Restore original toml
-          let _ = simplifile.write(toml_path, original_toml)
-
-          case test_result {
-            True ->
-              Ok(VersionTestResult(
-                version: version_to_test,
-                resolved_deps: resolved,
-              ))
-            False -> Error(Nil)
-          }
-        }
-        False -> {
-          // Check if this is a rate limit error
-          case is_rate_limited(output) {
-            True -> {
-              // Rate limited - retry if we haven't exceeded max retries
-              case attempt < max_rate_limit_retries {
-                True -> {
-                  let wait_seconds = rate_limit_wait_ms / 1000
-                  io.println(
-                    "    ⏳ Rate limited by Hex! Waiting "
-                    <> int.to_string(wait_seconds)
-                    <> "s for window reset (attempt "
-                    <> int.to_string(attempt + 1)
-                    <> "/"
-                    <> int.to_string(max_rate_limit_retries)
-                    <> ")...",
-                  )
-                  // Restore original toml before sleeping
-                  let _ = simplifile.write(toml_path, original_toml)
-                  process.sleep(rate_limit_wait_ms)
-                  // Retry
-                  test_version_with_retry(
-                    project_path,
-                    package_name,
-                    version_to_test,
-                    original_toml,
-                    our_packages,
-                    attempt + 1,
-                  )
-                }
-                False -> {
-                  io.println(
-                    "    ❌ Rate limit exceeded after "
-                    <> int.to_string(max_rate_limit_retries)
-                    <> " retries",
-                  )
-                  let _ = simplifile.write(toml_path, original_toml)
-                  Error(Nil)
-                }
-              }
-            }
-            False -> {
-              // Deps couldn't resolve - extract and show the error
-              let error_summary = extract_resolution_error(output)
-              io.println("    Deps failed to resolve: " <> error_summary)
-              // Restore original toml
-              let _ = simplifile.write(toml_path, original_toml)
-              Error(Nil)
-            }
-          }
-        }
-      }
-    }
-    Error(write_error) -> {
-      io.println(
-        "  Failed to write modified gleam.toml: " <> string.inspect(write_error),
-      )
-      Error(Nil)
-    }
+/// Write modified TOML and proceed with testing
+fn write_and_test_version(
+  context: TestContext,
+  modified_toml: String,
+) -> Result(VersionTestResult, Nil) {
+  case simplifile.write(context.toml_path, modified_toml) {
+    Ok(_) -> run_resolution_and_tests(context)
+    Error(write_error) -> handle_write_error(write_error)
   }
+}
+
+/// Handle failed TOML write
+fn handle_write_error(
+  write_error: simplifile.FileError,
+) -> Result(VersionTestResult, Nil) {
+  io.println(
+    "  Failed to write modified gleam.toml: " <> string.inspect(write_error),
+  )
+  Error(Nil)
+}
+
+/// Delete manifest and run dependency resolution
+fn run_resolution_and_tests(
+  context: TestContext,
+) -> Result(VersionTestResult, Nil) {
+  let _ = simplifile.delete(context.manifest_path)
+  let #(exit_code, output) = run_deps_download_with_output(context.project_path)
+
+  case exit_code == 0 {
+    True -> handle_resolution_success(context)
+    False -> handle_resolution_failure(context, output)
+  }
+}
+
+/// Handle successful dependency resolution - run tests
+fn handle_resolution_success(
+  context: TestContext,
+) -> Result(VersionTestResult, Nil) {
+  let resolved = parse_manifest(context.project_path, context.our_packages)
+  let test_passed = run_gleam_test(context.project_path)
+  let _ = simplifile.write(context.toml_path, context.original_toml)
+
+  case test_passed {
+    True ->
+      Ok(VersionTestResult(
+        version: context.version_to_test,
+        resolved_deps: resolved,
+      ))
+    False -> Error(Nil)
+  }
+}
+
+/// Handle failed dependency resolution - check for rate limit
+fn handle_resolution_failure(
+  context: TestContext,
+  output: String,
+) -> Result(VersionTestResult, Nil) {
+  case is_rate_limited(output) {
+    True -> handle_rate_limit(context)
+    False -> handle_incompatible_version(context, output)
+  }
+}
+
+/// Handle rate limit error - retry or fail
+fn handle_rate_limit(context: TestContext) -> Result(VersionTestResult, Nil) {
+  case context.attempt < max_rate_limit_retries {
+    True -> retry_after_rate_limit(context)
+    False -> fail_rate_limit_exceeded(context)
+  }
+}
+
+/// Wait and retry after rate limit
+fn retry_after_rate_limit(
+  context: TestContext,
+) -> Result(VersionTestResult, Nil) {
+  let wait_seconds = rate_limit_wait_ms / 1000
+  io.println(
+    "    ⏳ Rate limited by Hex! Waiting "
+    <> int.to_string(wait_seconds)
+    <> "s for window reset (attempt "
+    <> int.to_string(context.attempt + 1)
+    <> "/"
+    <> int.to_string(max_rate_limit_retries)
+    <> ")...",
+  )
+  let _ = simplifile.write(context.toml_path, context.original_toml)
+  process.sleep(rate_limit_wait_ms)
+
+  test_version_with_retry(
+    context.project_path,
+    context.package_name,
+    context.version_to_test,
+    context.original_toml,
+    context.our_packages,
+    context.attempt + 1,
+  )
+}
+
+/// Fail after exceeding rate limit retries
+fn fail_rate_limit_exceeded(
+  context: TestContext,
+) -> Result(VersionTestResult, Nil) {
+  io.println(
+    "    ❌ Rate limit exceeded after "
+    <> int.to_string(max_rate_limit_retries)
+    <> " retries",
+  )
+  let _ = simplifile.write(context.toml_path, context.original_toml)
+  Error(Nil)
+}
+
+/// Handle incompatible version (resolution failed, not rate limited)
+fn handle_incompatible_version(
+  context: TestContext,
+  output: String,
+) -> Result(VersionTestResult, Nil) {
+  let error_summary = extract_resolution_error(output)
+  io.println("    Deps failed to resolve: " <> error_summary)
+  let _ = simplifile.write(context.toml_path, context.original_toml)
+  Error(Nil)
 }
 
 /// Check if the error output indicates rate limiting
@@ -192,7 +379,13 @@ fn modify_toml_open_ranges(
 ) -> String {
   let lines = string.split(toml_content, "\n")
   let modified_lines =
-    modify_lines_for_open_ranges(lines, pin_package, pin_version, our_packages, [])
+    modify_lines_for_open_ranges(
+      lines,
+      pin_package,
+      pin_version,
+      our_packages,
+      [],
+    )
 
   string.join(modified_lines, "\n")
 }
@@ -209,7 +402,12 @@ fn modify_lines_for_open_ranges(
     [] -> list.reverse(accumulator)
     [line, ..rest] -> {
       let modified_line =
-        modify_single_line_for_open_ranges(line, pin_package, pin_version, our_packages)
+        modify_single_line_for_open_ranges(
+          line,
+          pin_package,
+          pin_version,
+          our_packages,
+        )
       modify_lines_for_open_ranges(
         rest,
         pin_package,
@@ -303,11 +501,10 @@ fn filter_error_lines(
   case remaining_lines {
     [] -> list.reverse(accumulator)
     [line, ..rest] -> {
-      let updated_accumulator =
-        case is_error_line(line) {
-          True -> [line, ..accumulator]
-          False -> accumulator
-        }
+      let updated_accumulator = case is_error_line(line) {
+        True -> [line, ..accumulator]
+        False -> accumulator
+      }
       filter_error_lines(rest, updated_accumulator)
     }
   }
@@ -347,11 +544,10 @@ fn trim_and_filter_empty(
     [] -> list.reverse(accumulator)
     [line, ..rest] -> {
       let trimmed = string.trim(line)
-      let updated_accumulator =
-        case trimmed != "" {
-          True -> [trimmed, ..accumulator]
-          False -> accumulator
-        }
+      let updated_accumulator = case trimmed != "" {
+        True -> [trimmed, ..accumulator]
+        False -> accumulator
+      }
       trim_and_filter_empty(updated_accumulator, rest)
     }
   }
@@ -461,7 +657,38 @@ fn run_shell_command(command: String) -> Int
 @external(erlang, "dream_rangefinder_ffi", "run_command_with_output")
 fn run_shell_command_with_output(command: String) -> #(Int, String)
 
-/// Find the lowest compatible version using binary search
+/// Finds the lowest compatible version using binary search.
+///
+/// Uses a binary search algorithm to efficiently find the oldest version of a
+/// dependency that is compatible with the project. This is much faster than
+/// testing every version sequentially.
+///
+/// ## Algorithm
+///
+/// 1. Sort versions in ascending order (oldest first)
+/// 2. Test the middle version
+/// 3. If it passes, search the lower half (there might be an older compatible version)
+/// 4. If it fails, search the upper half (older versions definitely won't work)
+/// 5. Continue until the lowest compatible version is found
+///
+/// ## Efficiency
+///
+/// For a package with 100 versions, binary search typically needs only 7-8 tests
+/// to find the lowest compatible version, compared to potentially 100 tests with
+/// linear search.
+///
+/// ## Parameters
+///
+/// - `project_path`: Path to the project directory
+/// - `package_name`: Name of the package to test
+/// - `versions`: List of all available versions to search through
+/// - `original_toml`: Original `gleam.toml` content to restore after each test
+/// - `our_packages`: Set of direct dependency package names
+///
+/// ## Returns
+///
+/// - `Some(VersionTestResult)`: The lowest version that passed tests, with resolved deps
+/// - `None`: If no compatible version was found or the version list is empty
 pub fn find_lowest_compatible(
   project_path: String,
   package_name: String,
@@ -484,7 +711,39 @@ pub fn find_lowest_compatible(
   }
 }
 
-/// Find the highest compatible version using binary search
+/// Finds the highest compatible version using binary search.
+///
+/// Uses a binary search algorithm to efficiently find the newest version of a
+/// dependency that is compatible with the project. This helps identify if there
+/// are newer versions available that the project could upgrade to.
+///
+/// ## Algorithm
+///
+/// 1. Sort versions in ascending order (oldest first, newest last)
+/// 2. Test the middle version
+/// 3. If it passes, search the upper half (there might be a newer compatible version)
+/// 4. If it fails, search the lower half (newer versions definitely won't work)
+/// 5. Continue until the highest compatible version is found
+///
+/// ## Use Cases
+///
+/// Finding the highest compatible version helps answer questions like:
+/// - "Can I upgrade to the latest version of gleam_json?"
+/// - "What's the newest version of this dependency that works with my code?"
+/// - "Is my project compatible with the latest releases?"
+///
+/// ## Parameters
+///
+/// - `project_path`: Path to the project directory
+/// - `package_name`: Name of the package to test
+/// - `versions`: List of all available versions to search through
+/// - `original_toml`: Original `gleam.toml` content to restore after each test
+/// - `our_packages`: Set of direct dependency package names
+///
+/// ## Returns
+///
+/// - `Some(VersionTestResult)`: The highest version that passed tests, with resolved deps
+/// - `None`: If no compatible version was found or the version list is empty
 pub fn find_highest_compatible(
   project_path: String,
   package_name: String,
@@ -692,7 +951,26 @@ fn list_get_helper(list: List(a), target: Int, current: Int) -> Option(a) {
   }
 }
 
-/// Cache type for memoizing test results
+/// A cache for memoizing version test results.
+///
+/// When testing a dependency, both the lowest and highest compatible version
+/// searches may test some of the same versions (particularly when using the
+/// optimized search algorithm that tests the current version first).
+///
+/// This cache maps version strings to their test results, preventing redundant
+/// tests and reducing both time and API calls.
+///
+/// ## Structure
+///
+/// The cache is a dictionary where:
+/// - **Key**: Version string (e.g., "1.2.3")
+/// - **Value**: `Ok(VersionTestResult)` if the version passed, `Error(Nil)` if it failed
+///
+/// ## Usage
+///
+/// The cache is passed through the binary search functions and updated as tests
+/// are performed. When a version is encountered that's already in the cache,
+/// the cached result is returned immediately without re-testing.
 pub type VersionCache =
   Dict(String, Result(VersionTestResult, Nil))
 
@@ -789,8 +1067,62 @@ fn binary_search_lowest_cached(
   }
 }
 
-/// Test a dependency and find its version range
-/// Uses optimized algorithm: test current version first, then search outward
+/// Tests a dependency and finds its complete compatible version range.
+///
+/// This is the main entry point for testing a single dependency. It uses an
+/// optimized algorithm that starts from the current version and searches outward,
+/// minimizing the number of tests needed to find both the lowest and highest
+/// compatible versions.
+///
+/// ## Algorithm
+///
+/// The function uses different strategies depending on available information:
+///
+/// ### When Current Version is Known (Optimized Path)
+///
+/// 1. Test the current version first to confirm it works
+/// 2. **For lowest**: Test the theoretical minimum (oldest version) first.
+///    If it passes, we're done. If not, binary search between it and current.
+/// 3. **For highest**: Test the newest version first.
+///    If it passes, we're done. If not, binary search between current and it.
+///
+/// This optimization often reduces the number of tests significantly because:
+/// - Many projects can use the oldest available version
+/// - Many projects can use the newest available version
+///
+/// ### When Current Version is Unknown (Standard Path)
+///
+/// Falls back to standard binary search for both lowest and highest.
+///
+/// ## Parameters
+///
+/// - `project_path`: Path to the project directory
+/// - `package_name`: Name of the package to test (e.g., "gleam_json")
+/// - `current_constraint`: The version constraint from `gleam.toml` (e.g., ">= 1.0.0")
+/// - `available_versions`: All versions of this package available on Hex
+/// - `current_version`: The version currently resolved in `manifest.toml`, if known
+/// - `original_toml`: Original `gleam.toml` content
+/// - `our_packages`: Set of all direct dependency names
+///
+/// ## Returns
+///
+/// A `TestResult` containing:
+/// - The package name and original constraint
+/// - The lowest compatible version found (if any)
+/// - The highest compatible version found (if any)
+///
+/// ## Example Output
+///
+/// For a package with versions 0.1.0 through 2.0.0 where 1.0.0+ is compatible:
+///
+/// ```gleam
+/// TestResult(
+///   package_name: "example",
+///   current_constraint: ">= 1.0.0",
+///   lowest_compatible: Some(VersionTestResult(version: Version(1, 0, 0), ...)),
+///   highest_compatible: Some(VersionTestResult(version: Version(2, 0, 0), ...)),
+/// )
+/// ```
 pub fn test_dependency(
   project_path: String,
   package_name: String,
@@ -1212,15 +1544,94 @@ fn find_highest_linear(
   }
 }
 
-/// Result of combination test
+/// The result of testing all discovered minimum versions together.
+///
+/// After finding the lowest compatible version for each dependency individually,
+/// the combination test verifies that all these minimums can work together.
+/// This is important because individual tests allow other dependencies to float,
+/// so the discovered minimums might not actually be compatible with each other.
+///
+/// ## Variants
+///
+/// ### `CombinationTestPassed(resolved_deps)`
+///
+/// All minimum versions resolved and tests passed. The `resolved_deps` field
+/// contains the exact versions that were resolved, which may differ from the
+/// pinned minimums for transitive dependencies.
+///
+/// ### `CombinationTestFailed(error)`
+///
+/// Either dependency resolution failed or tests failed. The `error` field
+/// contains a description of what went wrong, such as conflicting constraints
+/// or test failures.
+///
+/// ### `CombinationTestSkipped(reason)`
+///
+/// The combination test was not performed. Common reasons include:
+/// - No minimums were discovered
+/// - Rate limiting prevented the test
+/// - File I/O errors
+///
+/// ## Why This Test Matters
+///
+/// Consider a project with dependencies A and B, where:
+/// - A@1.0.0 requires C >= 2.0.0
+/// - B@1.0.0 requires C < 2.0.0
+///
+/// Testing A and B individually might succeed (with different versions of C),
+/// but testing them together would fail because their requirements conflict.
 pub type CombinationTestResult {
   CombinationTestPassed(resolved_deps: Dict(String, String))
   CombinationTestFailed(error: String)
   CombinationTestSkipped(reason: String)
 }
 
-/// Test all discovered minimums together in a single test
-/// This verifies that the discovered minimums actually work together
+/// Tests all discovered minimum versions together in a single test.
+///
+/// After testing each dependency individually and finding their lowest compatible
+/// versions, this function verifies that all those minimums can actually work
+/// together. This is a critical validation step because:
+///
+/// 1. Individual tests allow other dependencies to float to any compatible version
+/// 2. The minimums might have conflicting transitive dependency requirements
+/// 3. The combination might expose bugs not visible when testing individually
+///
+/// ## How It Works
+///
+/// 1. Extract the lowest compatible version from each `TestResult`
+/// 2. Modify `gleam.toml` to pin ALL dependencies to their discovered minimums
+/// 3. Run `gleam deps download` to attempt resolution
+/// 4. If resolution succeeds, run `gleam test`
+/// 5. Restore original files
+///
+/// ## Parameters
+///
+/// - `project_path`: Path to the project directory
+/// - `results`: List of `TestResult`s from individual dependency testing
+/// - `original_toml`: Original `gleam.toml` content to restore
+/// - `our_packages`: Set of direct dependency names
+///
+/// ## Returns
+///
+/// - `CombinationTestPassed(resolved_deps)`: All minimums work together
+/// - `CombinationTestFailed(error)`: Resolution or tests failed
+/// - `CombinationTestSkipped(reason)`: Test couldn't be performed
+///
+/// ## Example Scenario
+///
+/// If individual testing found:
+/// - gleam_json: lowest = 1.0.0
+/// - gleam_http: lowest = 3.0.0
+/// - gleam_stdlib: lowest = 0.34.0
+///
+/// This function tests whether the project works when ALL THREE are pinned
+/// to those specific versions simultaneously.
+///
+/// ## CI Implications
+///
+/// In strict mode, a failed combination test causes the tool to exit with
+/// a non-zero status code, making it useful for CI pipelines that want to
+/// ensure the declared minimums are actually tested together.
 pub fn test_minimum_combination(
   project_path: String,
   results: List(TestResult),
@@ -1337,7 +1748,10 @@ fn modify_lines_for_all_pins(
     [] -> list.reverse(accumulator)
     [line, ..rest] -> {
       let modified_line = modify_single_line_for_pins(line, pins, our_packages)
-      modify_lines_for_all_pins(rest, pins, our_packages, [modified_line, ..accumulator])
+      modify_lines_for_all_pins(rest, pins, our_packages, [
+        modified_line,
+        ..accumulator
+      ])
     }
   }
 }
@@ -1376,15 +1790,16 @@ fn extract_minimums_from_results(
   case remaining_results {
     [] -> list.reverse(accumulator)
     [test_result, ..rest] -> {
-      let updated_accumulator =
-        case test_result.lowest_compatible {
-          Some(version_result) -> {
-            let pair =
-              #(test_result.package_name, version.to_string(version_result.version))
-            [pair, ..accumulator]
-          }
-          None -> accumulator
+      let updated_accumulator = case test_result.lowest_compatible {
+        Some(version_result) -> {
+          let pair = #(
+            test_result.package_name,
+            version.to_string(version_result.version),
+          )
+          [pair, ..accumulator]
         }
+        None -> accumulator
+      }
       extract_minimums_from_results(rest, updated_accumulator)
     }
   }
@@ -1400,4 +1815,3 @@ fn print_minimum_versions(versions: List(#(String, String))) -> Nil {
     }
   }
 }
-

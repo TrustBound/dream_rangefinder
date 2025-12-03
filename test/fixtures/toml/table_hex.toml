@@ -1,0 +1,5 @@
+name = "test_project"
+
+[dependencies]
+gleam_http = { version = ">= 3.0.0" }
+

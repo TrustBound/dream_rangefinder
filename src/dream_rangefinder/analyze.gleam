@@ -1,7 +1,58 @@
 //// Core analysis logic for dream_rangefinder.
 ////
-//// This module contains the main `analyze` function that orchestrates
-//// the full compatibility analysis.
+//// This module contains the main `analyze` function that orchestrates the full
+//// compatibility analysis. It coordinates:
+////
+//// 1. Parsing the project's gleam.toml
+//// 2. Fetching available versions from Hex.pm
+//// 3. Building the constraint matrix
+//// 4. Testing version compatibility
+//// 5. Running the combination test
+////
+//// ## Safety Features
+////
+//// The analyzer automatically backs up and restores project files:
+////
+//// - `gleam.toml` is backed up before modification
+//// - `manifest.toml` is deleted during testing and restored after
+//// - Files are always restored, even on errors or interrupts
+////
+//// ## Example
+////
+//// ```gleam
+//// import dream_rangefinder/analyze
+//// import dream_rangefinder/config
+////
+//// let app_config = config.default()
+////
+//// // With progress callback
+//// let progress_callback = fn(event) {
+////   case event {
+////     analyze.FetchingVersions(name, _, _) -> io.println("Fetching: " <> name)
+////     _ -> Nil
+////   }
+//// }
+////
+//// case analyze.analyze(".", app_config, Some(progress_callback)) {
+////   Ok(analysis_result) -> {
+////     // Use result to generate reports
+////   }
+////   Error(error) -> {
+////     io.println("Analysis failed: " <> result.error_to_string(error))
+////   }
+//// }
+//// ```
+////
+//// let app_config = config.default()
+//// case analyze.analyze(".", app_config, None) {
+////   Ok(analysis_result) -> {
+////     // analysis_result contains all compatibility data
+////     io.println("Analyzed " <> int.to_string(list.length(analysis_result.packages)) <> " packages")
+////   }
+////   Error(error) -> {
+////     io.println("Analysis failed: " <> result.error_to_string(error))
+////   }
+//// }
 
 import dream_rangefinder/config.{type Config}
 import dream_rangefinder/constraint_matrix
@@ -23,27 +74,94 @@ import gleam/option.{type Option, None, Some}
 import gleam/result as gleam_result
 import gleam/set.{type Set}
 
-/// Progress callback type for reporting analysis progress.
+/// Type alias for progress callback functions.
+///
+/// Progress callbacks receive `ProgressEvent` values and can use them
+/// to display progress to the user.
+///
+/// ## Example
+///
+/// ```gleam
+/// let callback: ProgressCallback = fn(event) {
+///   case event {
+///     FetchingVersions(name, index, total) ->
+///       io.println("Fetching " <> name <> " (" <> int.to_string(index) <> "/" <> int.to_string(total) <> ")")
+///     _ -> Nil
+///   }
+/// }
+/// ```
 pub type ProgressCallback =
   fn(ProgressEvent) -> Nil
 
 /// Events reported during analysis for progress display.
+///
+/// These events allow callers to provide real-time feedback to users
+/// about what the analyzer is doing.
+///
+/// ## Variants
+///
+/// - `FetchingVersions`: Starting to fetch versions for a package
+/// - `FetchedVersions`: Finished fetching versions for a package
+/// - `BuildingMatrix`: Starting to build the constraint matrix
+/// - `TestingPackage`: Starting to test versions for a package
+/// - `TestingCombination`: Starting the combination test
+/// - `AnalysisComplete`: Analysis finished
 pub type ProgressEvent {
   /// Starting to fetch versions for a package.
+  /// Contains: package name, current index (1-based), total count.
   FetchingVersions(package_name: String, index: Int, total: Int)
-  /// Finished fetching versions.
+
+  /// Finished fetching versions for a package.
+  /// Contains: package name, number of versions found.
   FetchedVersions(package_name: String, count: Int)
-  /// Starting to build constraint matrix.
+
+  /// Starting to build the constraint matrix.
+  /// Contains: number of packages being analyzed.
   BuildingMatrix(package_count: Int)
-  /// Starting to test a package.
+
+  /// Starting to test versions for a package.
+  /// Contains: package name, number of versions to test.
   TestingPackage(package_name: String, version_count: Int)
-  /// Running combination test.
+
+  /// Starting the combination test (all minimums together).
+  /// Contains: number of packages in the combination.
   TestingCombination(package_count: Int)
+
   /// Analysis complete.
+  /// Contains: total duration in milliseconds.
   AnalysisComplete(duration_ms: Int)
 }
 
 /// Run the full compatibility analysis.
+///
+/// This is the main entry point for running analysis. It:
+///
+/// 1. Checks Hex API authentication
+/// 2. Backs up project files (gleam.toml, manifest.toml)
+/// 3. Parses dependencies from gleam.toml
+/// 4. Fetches available versions from Hex.pm
+/// 5. Builds the constraint matrix
+/// 6. Finds lowest and highest compatible versions for each package
+/// 7. Tests all minimums together (combination test)
+/// 8. Restores project files
+///
+/// ## Arguments
+///
+/// - `project_path`: Path to the Gleam project directory (containing gleam.toml)
+/// - `app_config`: Configuration options for the analysis
+/// - `progress`: Optional callback for progress reporting
+///
+/// ## Returns
+///
+/// - `Ok(AnalysisResult)`: Complete analysis results
+/// - `Error(AnalysisError)`: Fatal error that prevented analysis
+///
+/// ## Example
+///
+/// ```gleam
+/// import dream_rangefinder/analyze
+/// import dream_rangefinder/config
+/// ```
 pub fn analyze(
   project_path: String,
   app_config: Config,
@@ -124,9 +242,9 @@ fn run_analysis_with_backup(
   let theoretical_minimums = constraint_matrix.get_theoretical_minimums(matrix)
 
   // Prepare and run tests
-  let jobs =
+  let test_jobs =
     jobs.prepare_test_jobs(all_dependencies, fetch_results, current_versions)
-  let filtered_jobs = jobs.filter_excluded(jobs, app_config.exclude)
+  let filtered_jobs = jobs.filter_excluded(test_jobs, app_config.exclude)
 
   let test_results =
     run_all_tests(
@@ -382,13 +500,13 @@ fn parse_and_insert_version(
 
 fn run_all_tests(
   project_path: String,
-  jobs: List(jobs.DependencyTestJob),
+  test_jobs: List(jobs.DependencyTestJob),
   original_toml: String,
   our_packages: Set(String),
   theoretical_minimums: Dict(String, Version),
   progress: Option(ProgressCallback),
 ) -> List(tester.TestResult) {
-  list.map(jobs, run_single_test(
+  list.map(test_jobs, run_single_test(
     project_path,
     original_toml,
     our_packages,
@@ -471,14 +589,14 @@ fn convert_combination_result(
 }
 
 fn build_package_results(
-  jobs: List(jobs.DependencyTestJob),
+  test_jobs: List(jobs.DependencyTestJob),
   test_results: List(tester.TestResult),
   dev_dependency_names: Set(String),
   excluded: List(String),
 ) -> List(PackageResult) {
   let excluded_set = set.from_list(excluded)
   let result_dict = build_result_dict(test_results)
-  list.map(jobs, build_single_package_result(
+  list.map(test_jobs, build_single_package_result(
     result_dict,
     dev_dependency_names,
     excluded_set,
