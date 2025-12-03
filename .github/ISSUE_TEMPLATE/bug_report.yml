@@ -1,0 +1,108 @@
+name: Bug Report
+description: Report a bug or unexpected behavior
+title: "[Bug]: "
+labels: ["bug", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug! Please fill out the information below to help us reproduce and fix the issue.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the bug
+      description: A clear and concise description of what the bug is.
+      placeholder: When I do X, Y happens instead of Z...
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Provide step-by-step instructions to reproduce the issue.
+      placeholder: |
+        1. Run `gleam run -m dream_rangefinder`
+        2. See error
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen?
+      placeholder: I expected the analysis to complete...
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What actually happened? Include error messages if applicable.
+      placeholder: Instead, I got this error...
+    validations:
+      required: true
+
+  - type: textarea
+    id: gleam_toml
+    attributes:
+      label: Your gleam.toml (relevant parts)
+      description: Share your dependencies section if relevant.
+      placeholder: |
+        ```toml
+        [dependencies]
+        gleam_stdlib = ">= 0.44.0 and < 2.0.0"
+        # ... other deps
+        ```
+      render: toml
+
+  - type: input
+    id: dream-rangefinder-version
+    attributes:
+      label: dream_rangefinder version
+      description: What version of dream_rangefinder are you using?
+      placeholder: "0.1.0"
+    validations:
+      required: true
+
+  - type: input
+    id: gleam-version
+    attributes:
+      label: Gleam version
+      description: Run `gleam --version` to get your version
+      placeholder: "1.13.0"
+    validations:
+      required: true
+
+  - type: input
+    id: erlang-version
+    attributes:
+      label: Erlang/OTP version
+      description: Run `erl -version` to get your version
+      placeholder: "28.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      description: What operating system are you using?
+      options:
+        - Linux
+        - macOS
+        - Windows
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: additional
+    attributes:
+      label: Additional context
+      description: Add any other context about the problem here (screenshots, logs, etc.)
+      placeholder: Any other relevant information...
+

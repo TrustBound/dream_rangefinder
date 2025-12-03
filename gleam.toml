@@ -1,0 +1,22 @@
+name = "dream_rangefinder"
+version = "0.1.0"
+description = "Automatically discover the widest compatible version ranges for your Gleam dependencies"
+licences = ["MIT"]
+repository = { type = "github", user = "TrustBound", repo = "dream_rangefinder" }
+links = [{ title = "Documentation", href = "https://hexdocs.pm/dream_rangefinder" }]
+
+[dependencies]
+gleam_stdlib = ">= 0.44.0 and < 2.0.0"
+gleam_json = ">= 2.2.0 and < 4.0.0"
+gleam_http = ">= 4.3.0 and < 5.0.0"
+gleam_otp = ">= 1.2.0 and < 2.0.0"
+gleam_erlang = ">= 1.0.0 and < 2.0.0"
+simplifile = ">= 2.0.0 and < 3.0.0"
+tom = ">= 1.1.0 and < 3.0.0"
+envoy = ">= 1.0.0 and < 2.0.0"
+argv = ">= 1.0.0 and < 2.0.0"
+dream_http_client = ">= 1.0.0 and < 3.0.0"
+
+[dev-dependencies]
+gleeunit = ">= 1.0.0 and < 2.0.0"
+
