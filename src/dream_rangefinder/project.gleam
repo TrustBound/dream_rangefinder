@@ -38,7 +38,7 @@
 //// }
 //// ```
 
-import dream_rangefinder/deps.{type FileSystem}
+import dream_rangefinder/types.{type FileSystem}
 import gleam/option.{type Option, None, Some}
 import gleam/result
 

@@ -3,23 +3,18 @@
 //// This module provides functions to interact with hex.pm, the Erlang/Elixir
 //// package repository, to fetch package versions and dependency requirements.
 ////
-//// ## Authentication
+//// ## HTTP Client
 ////
-//// The Hex API requires authentication for reasonable rate limits:
+//// All functions accept a pre-configured `client.ClientRequest` from
+//// `dream_http_client`. The caller is responsible for:
 ////
-//// - **Unauthenticated**: 100 requests/minute (too slow for analysis)
-//// - **Authenticated**: 500 requests/minute (5x faster)
+//// - Setting the scheme (https)
+//// - Setting the host (hex.pm)
+//// - Adding authentication headers
+//// - Optionally attaching a recorder for testing
 ////
-//// Authentication is provided via the `HEX_API_KEY` environment variable:
-////
-//// ```sh
-//// export HEX_API_KEY="your-api-key-here"
-//// gleam run -m dream_rangefinder
-//// ```
-////
-//// To get an API key:
-//// 1. Go to https://hex.pm/settings
-//// 2. Under "API keys", create a new key with `api:read` permission
+//// This design allows full control over HTTP behavior, including recording
+//// and playback for deterministic tests.
 ////
 //// ## Rate Limiting
 ////
@@ -31,26 +26,27 @@
 //// ## Example
 ////
 //// ```gleam
+//// import dream_http_client/client
 //// import dream_rangefinder/hex_client
-//// import dream_rangefinder/deps
+//// import dream_rangefinder/types
+//// import gleam/http
 ////
-//// let dependencies = deps.production()
-//// case hex_client.fetch_versions("gleam_stdlib", dependencies) {
-////   Ok(result) -> {
-////     dependencies.console.println("Found " <> int.to_string(list.length(result.versions)) <> " versions")
-////   }
-////   Error(hex_client.RateLimited) -> {
-////     dependencies.console.println("Rate limited by Hex!")
-////   }
-////   Error(error) -> {
-////     // Handle other errors
-////   }
+//// let http_client = client.new
+////   |> client.scheme(http.Https)
+////   |> client.host("hex.pm")
+////   |> client.add_header("authorization", api_key)
+////
+//// let console = types.production_console()
+////
+//// case hex_client.fetch_versions("gleam_stdlib", http_client, console) {
+////   Ok(result) -> console.println("Found versions!")
+////   Error(hex_client.RateLimited) -> console.println("Rate limited!")
+////   Error(_) -> console.println("Error")
 //// }
 //// ```
 
-import dream_rangefinder/deps.{
-  type Console, type Dependencies, HttpRequest,
-}
+import dream_http_client/client.{type ClientRequest}
+import dream_rangefinder/types.{type Console}
 import dream_rangefinder/version.{type Version}
 import gleam/dict
 import gleam/dynamic
@@ -76,17 +72,15 @@ const rate_limit_wait_ms = 61_000
 /// ## Fields
 ///
 /// - `package_name`: The name of the package
-/// - `versions`: List of available versions, sorted ascending
+/// - `versions`: List of available versions, sorted ascending (oldest first)
 ///
 /// ## Example
 ///
 /// ```gleam
-/// case hex_client.fetch_versions("gleam_stdlib") {
+/// case hex_client.fetch_versions("gleam_stdlib", http_client, console) {
 ///   Ok(result) -> {
-///     io.println("Package: " <> result.package_name)
-///     list.each(result.versions, fn(version) {
-///       io.println("  " <> version.to_string(version))
-///     })
+///     console.println("Package: " <> result.package_name)
+///     // result.versions is sorted oldest to newest
 ///   }
 ///   Error(_) -> Nil
 /// }
@@ -103,7 +97,6 @@ pub type HexResult {
 /// - `ParseError`: Failed to parse API response JSON
 /// - `NotFound`: Package doesn't exist on Hex
 /// - `RateLimited`: Hit rate limit and all retries exhausted
-/// - `NotAuthenticated`: Missing HEX_API_KEY environment variable
 pub type HexError {
   /// Network or HTTP error during the request.
   RequestError(String)
@@ -113,81 +106,22 @@ pub type HexError {
   NotFound(String)
   /// Rate limit exceeded after all retry attempts.
   RateLimited
-  /// HEX_API_KEY environment variable not set.
-  NotAuthenticated(String)
-}
-
-/// Check for Hex API authentication.
-///
-/// Uses the injected authenticator to get the API key. In production this
-/// reads from the HEX_API_KEY environment variable. In tests with playback,
-/// a dummy key is used since no real requests are made.
-///
-/// ## Arguments
-///
-/// - `dependencies`: Dependencies including authenticator and console
-///
-/// ## Returns
-///
-/// - `Ok(api_key)`: The API key to use for authentication
-/// - `Error(message)`: Detailed instructions on how to set up authentication
-///
-/// ## Example
-///
-/// ```gleam
-/// let dependencies = deps.production()
-/// case hex_client.check_authentication(dependencies) {
-///   Ok(key) -> dependencies.console.println("Authenticated!")
-///   Error(message) -> dependencies.console.println(message)
-/// }
-/// ```
-pub fn check_authentication(dependencies: Dependencies) -> Result(String, String) {
-  case dependencies.auth.get_hex_api_key() {
-    Ok(key) -> {
-      dependencies.console.println("✓ Using HEX_API_KEY")
-      Ok(key)
-    }
-    Error(_) -> {
-      Error(
-        "
-╔══════════════════════════════════════════════════════════════════════╗
-║                    HEX_API_KEY REQUIRED                               ║
-╠══════════════════════════════════════════════════════════════════════╣
-║  This tool requires the HEX_API_KEY environment variable.             ║
-║                                                                        ║
-║  Unauthenticated: 100 requests/minute (too slow for this tool)        ║
-║  Authenticated:   500 requests/minute (5x faster!)                    ║
-║                                                                        ║
-║  To set up:                                                            ║
-║                                                                        ║
-║  1. Generate an API key at: https://hex.pm/settings                   ║
-║     (Under 'API keys', create a new key with 'api:read' permission)   ║
-║                                                                        ║
-║  2. Set the environment variable:                                      ║
-║     export HEX_API_KEY=\"your-api-key-here\"                            ║
-║                                                                        ║
-║  Note: Keys in ~/.hex/hex.config are encrypted and cannot be used.    ║
-╚══════════════════════════════════════════════════════════════════════╝
-",
-      )
-    }
-  }
 }
 
 /// Fetch all available versions for a package from Hex.pm.
 ///
 /// This function:
-/// 1. Verifies HEX_API_KEY authentication
-/// 2. Fetches the package info from Hex.pm API
-/// 3. Filters out retired versions
-/// 4. Returns versions sorted in ascending order
+/// 1. Fetches the package info from Hex.pm API
+/// 2. Filters out retired versions
+/// 3. Returns versions sorted in ascending order
 ///
 /// Automatically retries on rate limit errors (up to 3 times with 61s waits).
 ///
 /// ## Arguments
 ///
 /// - `package_name`: The name of the package on hex.pm
-/// - `deps`: Dependencies for HTTP requests and console output
+/// - `http_client`: Pre-configured HTTP client with auth headers
+/// - `console`: Console for progress output
 ///
 /// ## Returns
 ///
@@ -197,121 +131,129 @@ pub fn check_authentication(dependencies: Dependencies) -> Result(String, String
 /// ## Example
 ///
 /// ```gleam
-/// let deps = deps.production()
-/// case hex_client.fetch_versions("gleam_json", dependencies) {
+/// import dream_http_client/client
+/// import gleam/http
+///
+/// let http_client = client.new
+///   |> client.scheme(http.Https)
+///   |> client.host("hex.pm")
+///   |> client.add_header("authorization", api_key)
+///
+/// case hex_client.fetch_versions("gleam_json", http_client, console) {
 ///   Ok(result) -> {
 ///     // result.versions is sorted ascending (oldest first)
 ///     let newest = list.last(result.versions)
 ///   }
 ///   Error(hex_client.NotFound(_)) -> {
-///     dependencies.console.println("Package not found!")
+///     console.println("Package not found!")
 ///   }
 ///   Error(_) -> {
-///     dependencies.console.println("Failed to fetch")
+///     console.println("Failed to fetch")
 ///   }
 /// }
 /// ```
 pub fn fetch_versions(
   package_name: String,
-  dependencies: Dependencies,
+  http_client: ClientRequest,
+  console: Console,
 ) -> Result(HexResult, HexError) {
-  case check_authentication(dependencies) {
-    Ok(api_key) -> fetch_versions_authenticated(package_name, api_key, dependencies)
-    Error(error_message) -> Error(NotAuthenticated(error_message))
-  }
+  fetch_versions_with_retry(package_name, http_client, console, 0)
 }
 
-/// Fetch versions with authentication.
-fn fetch_versions_authenticated(
-  package_name: String,
-  api_key: String,
-  dependencies: Dependencies,
-) -> Result(HexResult, HexError) {
-  fetch_versions_with_retry(package_name, api_key, 0, dependencies)
-}
-
-/// Internal: fetch with retry logic.
 fn fetch_versions_with_retry(
   package_name: String,
-  api_key: String,
+  http_client: ClientRequest,
+  console: Console,
   attempt: Int,
-  dependencies: Dependencies,
 ) -> Result(HexResult, HexError) {
-  let request =
-    HttpRequest(
-      method: http.Get,
-      scheme: http.Https,
-      host: "hex.pm",
-      path: "/api/packages/" <> package_name,
-      headers: [
-        #("accept", "application/json"),
-        #("user-agent", "dream_rangefinder/0.1.0"),
-        #("authorization", api_key),
-      ],
-      body: "",
-      timeout_ms: 30_000,
-    )
+  let request_result =
+    http_client
+    |> client.method(http.Get)
+    |> client.path("/api/packages/" <> package_name)
+    |> client.add_header("accept", "application/json")
+    |> client.add_header("user-agent", "dream_rangefinder/0.1.0")
+    |> client.timeout(30_000)
+    |> client.send()
 
-  case dependencies.http.send(request) {
-    Ok(body) -> parse_hex_response(package_name, body, dependencies.console)
+  handle_versions_response(
+    package_name,
+    request_result,
+    http_client,
+    console,
+    attempt,
+  )
+}
+
+fn handle_versions_response(
+  package_name: String,
+  request_result: Result(String, String),
+  http_client: ClientRequest,
+  console: Console,
+  attempt: Int,
+) -> Result(HexResult, HexError) {
+  case request_result {
+    Ok(body) -> parse_hex_response(package_name, body, console)
     Error(error_message) ->
-      handle_fetch_error(package_name, error_message, api_key, attempt, dependencies)
+      handle_versions_error(
+        package_name,
+        error_message,
+        http_client,
+        console,
+        attempt,
+      )
   }
 }
 
-/// Handle errors from fetch_versions HTTP requests.
-fn handle_fetch_error(
+fn handle_versions_error(
   package_name: String,
   error_message: String,
-  api_key: String,
+  http_client: ClientRequest,
+  console: Console,
   attempt: Int,
-  dependencies: Dependencies,
 ) -> Result(HexResult, HexError) {
   case string.contains(error_message, "404") {
     True -> Error(NotFound("Package not found: " <> package_name))
-    False -> handle_possible_rate_limit(package_name, error_message, api_key, attempt, dependencies)
+    False ->
+      check_versions_rate_limit(
+        package_name,
+        error_message,
+        http_client,
+        console,
+        attempt,
+      )
   }
 }
 
-/// Handle possible rate limit error.
-fn handle_possible_rate_limit(
+fn check_versions_rate_limit(
   package_name: String,
   error_message: String,
-  api_key: String,
+  http_client: ClientRequest,
+  console: Console,
   attempt: Int,
-  dependencies: Dependencies,
 ) -> Result(HexResult, HexError) {
-  let is_rate_limited =
-    string.contains(error_message, "429")
-    || string.contains(error_message, "rate")
-    || string.contains(error_message, "Too Many")
-  case is_rate_limited {
-    True -> handle_rate_limit(package_name, api_key, attempt, dependencies)
+  case is_rate_limit_error(error_message) {
+    True ->
+      retry_versions_after_rate_limit(
+        package_name,
+        http_client,
+        console,
+        attempt,
+      )
     False -> Error(RequestError("Request failed: " <> error_message))
   }
 }
 
-/// Handle rate limit by waiting and retrying.
-fn handle_rate_limit(
+fn retry_versions_after_rate_limit(
   package_name: String,
-  api_key: String,
+  http_client: ClientRequest,
+  console: Console,
   attempt: Int,
-  dependencies: Dependencies,
 ) -> Result(HexResult, HexError) {
   case attempt < max_retries {
     True -> {
-      let wait_seconds = rate_limit_wait_ms / 1000
-      dependencies.console.println(
-        "    ⏳ Rate limited! Waiting "
-        <> int.to_string(wait_seconds)
-        <> "s for window reset (attempt "
-        <> int.to_string(attempt + 1)
-        <> "/"
-        <> int.to_string(max_retries)
-        <> ")...",
-      )
+      print_rate_limit_message(console, attempt)
       process.sleep(rate_limit_wait_ms)
-      fetch_versions_with_retry(package_name, api_key, attempt + 1, dependencies)
+      fetch_versions_with_retry(package_name, http_client, console, attempt + 1)
     }
     False -> Error(RateLimited)
   }
@@ -322,40 +264,16 @@ type HexRelease {
   HexRelease(version: String, retired: Bool)
 }
 
-/// Parse the JSON response from Hex API, filtering out retired versions.
 fn parse_hex_response(
   package_name: String,
   body: String,
   console: Console,
 ) -> Result(HexResult, HexError) {
-  // Get releases as dynamic list, then extract fields manually
   let decoder = decode.at(["releases"], decode.list(decode.dynamic))
 
   case json.parse(body, decoder) {
-    Ok(release_dynamics) -> {
-      // Extract version and retired status from each release
-      let releases = list.filter_map(release_dynamics, parse_single_release)
-
-      // Filter out retired versions and count them
-      let non_retired = filter_non_retired_releases(releases, [])
-      let retired_count = list.length(releases) - list.length(non_retired)
-
-      case retired_count > 0 {
-        True ->
-          console.println(
-            "    (skipped "
-            <> int.to_string(retired_count)
-            <> " retired versions)",
-          )
-        False -> Nil
-      }
-
-      let versions =
-        extract_versions_from_releases([], non_retired)
-        |> version.sort_ascending
-
-      Ok(HexResult(package_name: package_name, versions: versions))
-    }
+    Ok(release_dynamics) ->
+      build_hex_result(package_name, release_dynamics, console)
     Error(error) ->
       Error(ParseError(
         "Failed to parse Hex response: " <> string.inspect(error),
@@ -363,33 +281,57 @@ fn parse_hex_response(
   }
 }
 
-/// Parse a single release from dynamic data.
+fn build_hex_result(
+  package_name: String,
+  release_dynamics: List(dynamic.Dynamic),
+  console: Console,
+) -> Result(HexResult, HexError) {
+  let releases = list.filter_map(release_dynamics, parse_single_release)
+  let non_retired = filter_non_retired_releases(releases, [])
+  let retired_count = list.length(releases) - list.length(non_retired)
+
+  print_retired_count_if_any(console, retired_count)
+
+  let versions =
+    extract_versions_from_releases([], non_retired)
+    |> version.sort_ascending
+
+  Ok(HexResult(package_name: package_name, versions: versions))
+}
+
+fn print_retired_count_if_any(console: Console, retired_count: Int) -> Nil {
+  case retired_count > 0 {
+    True ->
+      console.println(
+        "    (skipped " <> int.to_string(retired_count) <> " retired versions)",
+      )
+    False -> Nil
+  }
+}
+
 fn parse_single_release(dyn: dynamic.Dynamic) -> Result(HexRelease, Nil) {
-  // Get the version string
   let version_decoder = decode.at(["version"], decode.string)
   let version_result = decode.run(dyn, version_decoder)
 
-  // Check if retired field exists - the field is absent when not retired
   let retired_decoder = decode.at(["retired"], decode.dynamic)
   let retired_result = decode.run(dyn, retired_decoder)
 
+  build_release_from_decoded(version_result, retired_result)
+}
+
+fn build_release_from_decoded(
+  version_result: Result(String, List(decode.DecodeError)),
+  retired_result: Result(dynamic.Dynamic, List(decode.DecodeError)),
+) -> Result(HexRelease, Nil) {
   case version_result {
     Ok(version_string) -> {
-      // If retired field exists (and parsed successfully), it's retired
-      // If retired field is missing, it's not retired
-      let is_retired = case retired_result {
-        Ok(_) -> True
-        // Field exists = retired
-        Error(_) -> False
-        // Field missing = not retired
-      }
+      let is_retired = result.is_ok(retired_result)
       Ok(HexRelease(version: version_string, retired: is_retired))
     }
     Error(_) -> Error(Nil)
   }
 }
 
-/// Filter releases to only non-retired ones.
 fn filter_non_retired_releases(
   remaining: List(HexRelease),
   accumulator: List(HexRelease),
@@ -397,17 +339,22 @@ fn filter_non_retired_releases(
   case remaining {
     [] -> list.reverse(accumulator)
     [release, ..rest] -> {
-      let updated_accumulator =
-        case release.retired {
-          True -> accumulator
-          False -> [release, ..accumulator]
-        }
+      let updated_accumulator = add_if_not_retired(release, accumulator)
       filter_non_retired_releases(rest, updated_accumulator)
     }
   }
 }
 
-/// Extract version objects from releases.
+fn add_if_not_retired(
+  release: HexRelease,
+  accumulator: List(HexRelease),
+) -> List(HexRelease) {
+  case release.retired {
+    True -> accumulator
+    False -> [release, ..accumulator]
+  }
+}
+
 fn extract_versions_from_releases(
   accumulator: List(Version),
   remaining: List(HexRelease),
@@ -415,13 +362,19 @@ fn extract_versions_from_releases(
   case remaining {
     [] -> list.reverse(accumulator)
     [release, ..rest] -> {
-      let updated_accumulator =
-        case version.parse(release.version) {
-          Ok(parsed_version) -> [parsed_version, ..accumulator]
-          Error(_) -> accumulator
-        }
+      let updated_accumulator = add_parsed_version(release, accumulator)
       extract_versions_from_releases(updated_accumulator, rest)
     }
+  }
+}
+
+fn add_parsed_version(
+  release: HexRelease,
+  accumulator: List(Version),
+) -> List(Version) {
+  case version.parse(release.version) {
+    Ok(parsed_version) -> [parsed_version, ..accumulator]
+    Error(_) -> accumulator
   }
 }
 
@@ -434,6 +387,8 @@ fn extract_versions_from_releases(
 /// ## Arguments
 ///
 /// - `package_names`: List of package names to fetch
+/// - `http_client`: Pre-configured HTTP client with auth headers
+/// - `console`: Console for progress output
 ///
 /// ## Returns
 ///
@@ -442,35 +397,45 @@ fn extract_versions_from_releases(
 /// ## Example
 ///
 /// ```gleam
-/// let deps = deps.production()
-/// let results = hex_client.fetch_all_versions(["gleam_stdlib", "gleam_json"], dependencies)
+/// let results = hex_client.fetch_all_versions(
+///   ["gleam_stdlib", "gleam_json"],
+///   http_client,
+///   console,
+/// )
 /// list.each(results, fn(result) {
 ///   let #(name, fetch_result) = result
 ///   case fetch_result {
-///     Ok(hex_result) -> dependencies.console.println(name <> ": " <> int.to_string(list.length(hex_result.versions)))
-///     Error(_) -> dependencies.console.println(name <> ": failed")
+///     Ok(hex_result) -> console.println(name <> ": ok")
+///     Error(_) -> console.println(name <> ": failed")
 ///   }
 /// })
 /// ```
 pub fn fetch_all_versions(
   package_names: List(String),
-  dependencies: Dependencies,
+  http_client: ClientRequest,
+  console: Console,
 ) -> List(#(String, Result(HexResult, HexError))) {
-  fetch_all_versions_loop(package_names, [], dependencies)
+  fetch_all_versions_loop(package_names, [], http_client, console)
 }
 
-/// Loop helper for fetching all versions.
 fn fetch_all_versions_loop(
   remaining: List(String),
   accumulator: List(#(String, Result(HexResult, HexError))),
-  dependencies: Dependencies,
+  http_client: ClientRequest,
+  console: Console,
 ) -> List(#(String, Result(HexResult, HexError))) {
   case remaining {
     [] -> list.reverse(accumulator)
     [name, ..rest] -> {
-      dependencies.console.println("Fetching versions for: " <> name)
-      let result = #(name, fetch_versions(name, dependencies))
-      fetch_all_versions_loop(rest, [result, ..accumulator], dependencies)
+      console.println("Fetching versions for: " <> name)
+      let fetch_result = fetch_versions(name, http_client, console)
+      let result = #(name, fetch_result)
+      fetch_all_versions_loop(
+        rest,
+        [result, ..accumulator],
+        http_client,
+        console,
+      )
     }
   }
 }
@@ -479,7 +444,7 @@ fn fetch_all_versions_loop(
 ///
 /// ## Arguments
 ///
-/// - `result`: The HexResult to extract versions from
+/// - `hex_result`: The HexResult to extract versions from
 ///
 /// ## Returns
 ///
@@ -488,16 +453,16 @@ fn fetch_all_versions_loop(
 /// ## Example
 ///
 /// ```gleam
-/// case hex_client.fetch_versions("gleam_stdlib") {
-///   Ok(result) -> {
-///     let versions = hex_client.get_versions(result)
+/// case hex_client.fetch_versions("gleam_stdlib", http_client, console) {
+///   Ok(hex_result) -> {
+///     let versions = hex_client.get_versions(hex_result)
 ///     // Use versions...
 ///   }
 ///   Error(_) -> []
 /// }
 /// ```
-pub fn get_versions(result: HexResult) -> List(Version) {
-  result.versions
+pub fn get_versions(hex_result: HexResult) -> List(Version) {
+  hex_result.versions
 }
 
 /// A dependency requirement from a package release.
@@ -528,7 +493,8 @@ pub type Requirement {
 ///
 /// - `package_name`: The package to fetch requirements for
 /// - `package_version`: The specific version to check
-/// - `deps`: Dependencies for HTTP requests and console output
+/// - `http_client`: Pre-configured HTTP client with auth headers
+/// - `console`: Console for progress output
 ///
 /// ## Returns
 ///
@@ -538,169 +504,154 @@ pub type Requirement {
 /// ## Example
 ///
 /// ```gleam
-/// let deps = deps.production()
-/// case hex_client.fetch_requirements("gleam_json", Version(1, 0, 0), dependencies) {
+/// case hex_client.fetch_requirements("gleam_json", version, http_client, console) {
 ///   Ok(requirements) -> {
 ///     list.each(requirements, fn(requirement) {
-///       dependencies.console.println(requirement.name <> ": " <> requirement.constraint)
+///       console.println(requirement.name <> ": " <> requirement.constraint)
 ///     })
 ///   }
-///   Error(_) -> dependencies.console.println("Failed to fetch requirements")
+///   Error(_) -> console.println("Failed to fetch requirements")
 /// }
 /// ```
 pub fn fetch_requirements(
   package_name: String,
   package_version: Version,
-  dependencies: Dependencies,
+  http_client: ClientRequest,
+  console: Console,
 ) -> Result(List(Requirement), HexError) {
-  case check_authentication(dependencies) {
-    Ok(api_key) ->
-      fetch_requirements_authenticated(package_name, package_version, api_key, dependencies)
-    Error(error_message) -> Error(NotAuthenticated(error_message))
-  }
+  fetch_requirements_with_retry(
+    package_name,
+    package_version,
+    http_client,
+    console,
+    0,
+  )
 }
 
-/// Fetch requirements with authentication.
-fn fetch_requirements_authenticated(
-  package_name: String,
-  package_version: Version,
-  api_key: String,
-  dependencies: Dependencies,
-) -> Result(List(Requirement), HexError) {
-  fetch_requirements_with_retry(package_name, package_version, api_key, 0, dependencies)
-}
-
-/// Internal: fetch requirements with retry logic.
 fn fetch_requirements_with_retry(
   package_name: String,
   package_version: Version,
-  api_key: String,
+  http_client: ClientRequest,
+  console: Console,
   attempt: Int,
-  dependencies: Dependencies,
 ) -> Result(List(Requirement), HexError) {
-  let version_str = version.to_string(package_version)
+  let version_string = version.to_string(package_version)
+  let path = "/api/packages/" <> package_name <> "/releases/" <> version_string
 
-  let request =
-    HttpRequest(
-      method: http.Get,
-      scheme: http.Https,
-      host: "hex.pm",
-      path: "/api/packages/" <> package_name <> "/releases/" <> version_str,
-      headers: [
-        #("accept", "application/json"),
-        #("user-agent", "dream_rangefinder/0.1.0"),
-        #("authorization", api_key),
-      ],
-      body: "",
-      timeout_ms: 30_000,
-    )
+  let request_result =
+    http_client
+    |> client.method(http.Get)
+    |> client.path(path)
+    |> client.add_header("accept", "application/json")
+    |> client.add_header("user-agent", "dream_rangefinder/0.1.0")
+    |> client.timeout(30_000)
+    |> client.send()
 
-  case dependencies.http.send(request) {
+  handle_requirements_response(
+    package_name,
+    package_version,
+    request_result,
+    http_client,
+    console,
+    attempt,
+  )
+}
+
+fn handle_requirements_response(
+  package_name: String,
+  package_version: Version,
+  request_result: Result(String, String),
+  http_client: ClientRequest,
+  console: Console,
+  attempt: Int,
+) -> Result(List(Requirement), HexError) {
+  case request_result {
     Ok(body) -> parse_requirements_response(body)
     Error(error_message) ->
       handle_requirements_error(
         package_name,
         package_version,
         error_message,
-        api_key,
+        http_client,
+        console,
         attempt,
-        dependencies,
       )
   }
 }
 
-/// Handle errors from fetch_requirements HTTP requests.
 fn handle_requirements_error(
   package_name: String,
   package_version: Version,
   error_message: String,
-  api_key: String,
+  http_client: ClientRequest,
+  console: Console,
   attempt: Int,
-  dependencies: Dependencies,
 ) -> Result(List(Requirement), HexError) {
-  let version_str = version.to_string(package_version)
+  let version_string = version.to_string(package_version)
   case string.contains(error_message, "404") {
     True ->
       Error(NotFound(
-        "Release not found: " <> package_name <> "@" <> version_str,
+        "Release not found: " <> package_name <> "@" <> version_string,
       ))
     False ->
-      handle_requirements_rate_limit(
+      check_requirements_rate_limit(
         package_name,
         package_version,
         error_message,
-        api_key,
+        http_client,
+        console,
         attempt,
-        dependencies,
       )
   }
 }
 
-/// Handle possible rate limit error for requirements fetch.
-fn handle_requirements_rate_limit(
+fn check_requirements_rate_limit(
   package_name: String,
   package_version: Version,
   error_message: String,
-  api_key: String,
+  http_client: ClientRequest,
+  console: Console,
   attempt: Int,
-  dependencies: Dependencies,
 ) -> Result(List(Requirement), HexError) {
-  let is_rate_limited =
-    string.contains(error_message, "429")
-    || string.contains(error_message, "rate")
-    || string.contains(error_message, "Too Many")
-  case is_rate_limited {
+  case is_rate_limit_error(error_message) {
     True ->
       retry_requirements_after_rate_limit(
         package_name,
         package_version,
-        api_key,
+        http_client,
+        console,
         attempt,
-        dependencies,
       )
     False -> Error(RequestError("Request failed: " <> error_message))
   }
 }
 
-/// Retry requirements fetch after rate limit wait.
 fn retry_requirements_after_rate_limit(
   package_name: String,
   package_version: Version,
-  api_key: String,
+  http_client: ClientRequest,
+  console: Console,
   attempt: Int,
-  dependencies: Dependencies,
 ) -> Result(List(Requirement), HexError) {
   case attempt < max_retries {
     True -> {
-      let wait_seconds = rate_limit_wait_ms / 1000
-      dependencies.console.println(
-        "    ⏳ Rate limited! Waiting "
-        <> int.to_string(wait_seconds)
-        <> "s for window reset (attempt "
-        <> int.to_string(attempt + 1)
-        <> "/"
-        <> int.to_string(max_retries)
-        <> ")...",
-      )
+      print_rate_limit_message(console, attempt)
       process.sleep(rate_limit_wait_ms)
       fetch_requirements_with_retry(
         package_name,
         package_version,
-        api_key,
+        http_client,
+        console,
         attempt + 1,
-        dependencies,
       )
     }
     False -> Error(RateLimited)
   }
 }
 
-/// Parse the requirements from a release response.
 fn parse_requirements_response(
   body: String,
 ) -> Result(List(Requirement), HexError) {
-  // The requirements field is an object where keys are package names
-  // and values have "requirement" field with the constraint
   let decoder =
     decode.at(
       ["requirements"],
@@ -720,7 +671,6 @@ fn parse_requirements_response(
   }
 }
 
-/// Convert dict entries to Requirement types.
 fn convert_dict_entries_to_requirements(
   remaining: List(#(String, String)),
   accumulator: List(Requirement),
@@ -733,6 +683,27 @@ fn convert_dict_entries_to_requirements(
       convert_dict_entries_to_requirements(rest, [requirement, ..accumulator])
     }
   }
+}
+
+// Shared helpers
+
+fn is_rate_limit_error(error_message: String) -> Bool {
+  string.contains(error_message, "429")
+  || string.contains(error_message, "rate")
+  || string.contains(error_message, "Too Many")
+}
+
+fn print_rate_limit_message(console: Console, attempt: Int) -> Nil {
+  let wait_seconds = rate_limit_wait_ms / 1000
+  console.println(
+    "    ⏳ Rate limited! Waiting "
+    <> int.to_string(wait_seconds)
+    <> "s for window reset (attempt "
+    <> int.to_string(attempt + 1)
+    <> "/"
+    <> int.to_string(max_retries)
+    <> ")...",
+  )
 }
 
 /// Extract the minimum version from a constraint string.
@@ -763,38 +734,45 @@ fn convert_dict_entries_to_requirements(
 /// // -> Ok(Version(2, 0, 0))
 /// ```
 pub fn extract_minimum_version(constraint: String) -> Result(Version, String) {
-  // Look for patterns like ">= X.Y.Z" or "~> X.Y"
   let trimmed = string.trim(constraint)
+  try_parse_gte_constraint(trimmed)
+}
 
-  // Handle ">= X.Y.Z" format
+fn try_parse_gte_constraint(trimmed: String) -> Result(Version, String) {
   case string.split(trimmed, ">=") {
-    [_, rest] -> {
-      let version_part =
-        rest
-        |> string.trim
-        |> string.split(" ")
-        |> list.first
-        |> result.unwrap("")
-        |> string.trim
+    [_, rest] -> parse_version_from_rest(rest)
+    _ -> try_parse_pessimistic_constraint(trimmed)
+  }
+}
 
+fn try_parse_pessimistic_constraint(trimmed: String) -> Result(Version, String) {
+  case string.split(trimmed, "~>") {
+    [_, rest] -> {
+      let version_part = string.trim(rest)
       version.parse(version_part)
     }
-    _ ->
-      // Handle "~> X.Y.Z" format (pessimistic constraint)
-      case string.split(trimmed, "~>") {
-        [_, rest] -> {
-          let version_part = string.trim(rest)
-          version.parse(version_part)
-        }
-        _ ->
-          // Handle exact version "== X.Y.Z"
-          case string.split(trimmed, "==") {
-            [_, rest] -> {
-              let version_part = string.trim(rest)
-              version.parse(version_part)
-            }
-            _ -> Error("Could not extract minimum version from: " <> constraint)
-          }
-      }
+    _ -> try_parse_exact_constraint(trimmed)
   }
+}
+
+fn try_parse_exact_constraint(trimmed: String) -> Result(Version, String) {
+  case string.split(trimmed, "==") {
+    [_, rest] -> {
+      let version_part = string.trim(rest)
+      version.parse(version_part)
+    }
+    _ -> Error("Could not extract minimum version from: " <> trimmed)
+  }
+}
+
+fn parse_version_from_rest(rest: String) -> Result(Version, String) {
+  let version_part =
+    rest
+    |> string.trim
+    |> string.split(" ")
+    |> list.first
+    |> result.unwrap("")
+    |> string.trim
+
+  version.parse(version_part)
 }

@@ -52,7 +52,7 @@
 //// }
 //// ```
 
-import dream_rangefinder/deps.{type FileSystem}
+import dream_rangefinder/types.{type FileSystem}
 import dream_rangefinder/version.{type Version}
 import gleam/dict.{type Dict}
 import gleam/list

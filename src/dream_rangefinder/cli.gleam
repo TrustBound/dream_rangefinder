@@ -94,11 +94,14 @@
 //// ```
 
 import argv
+import dream_http_client/client
 import dream_rangefinder/analyze.{type ProgressEvent}
 import dream_rangefinder/config.{type Config}
-import dream_rangefinder/deps
 import dream_rangefinder/format
 import dream_rangefinder/result
+import dream_rangefinder/types
+import envoy
+import gleam/http
 import gleam/int
 import gleam/io
 import gleam/list
@@ -490,11 +493,52 @@ fn run_analysis(options: CliOptions) -> Nil {
   io.println("Test commands: " <> string.join(app_config.test_commands, ", "))
   io.println("")
 
-  let progress_callback = Some(print_progress)
+  // Create dependencies for the analysis
+  case create_http_client() {
+    Error(message) -> {
+      io.println("Error: " <> message)
+      exit(exit_error)
+    }
+    Ok(http_client) -> {
+      let filesystem = types.production_filesystem()
+      let shell = types.production_shell()
+      let console = types.production_console()
+      let progress_callback = Some(print_progress)
 
-  case analyze.analyze(options.project_path, app_config, progress_callback) {
-    Ok(analysis_result) -> handle_analysis_success(analysis_result, app_config)
-    Error(error) -> handle_analysis_error(error)
+      case
+        analyze.analyze(
+          options.project_path,
+          app_config,
+          progress_callback,
+          http_client,
+          filesystem,
+          shell,
+          console,
+        )
+      {
+        Ok(analysis_result) ->
+          handle_analysis_success(analysis_result, app_config)
+        Error(error) -> handle_analysis_error(error)
+      }
+    }
+  }
+}
+
+fn create_http_client() -> Result(client.ClientRequest, String) {
+  case envoy.get("HEX_API_KEY") {
+    Ok(api_key) -> {
+      let http_client =
+        client.new
+        |> client.scheme(http.Https)
+        |> client.host("hex.pm")
+        |> client.add_header("authorization", api_key)
+      Ok(http_client)
+    }
+    Error(_) ->
+      Error(
+        "HEX_API_KEY environment variable not set. "
+        <> "Get an API key from https://hex.pm/settings",
+      )
   }
 }
 
@@ -552,7 +596,7 @@ fn load_base_config(config_path: Option(String)) -> Config {
 }
 
 fn load_config_from_file(path: String) -> Config {
-  let filesystem = deps.production().filesystem
+  let filesystem = types.production_filesystem()
   case config.parse_file(path, filesystem) {
     Ok(loaded_config) -> loaded_config
     Error(error) -> {

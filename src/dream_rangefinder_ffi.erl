@@ -1,5 +1,5 @@
 -module(dream_rangefinder_ffi).
--export([run_command/1, run_command_with_output/1]).
+-export([run_command/1, run_command_with_output/1, current_timestamp_ms/0, current_iso_timestamp/0]).
 
 %% Run a shell command and return the exit code
 run_command(Command) ->
@@ -42,4 +42,13 @@ collect_output(Port, Acc) ->
 
 escape_quotes(Str) ->
     lists:flatten(string:replace(Str, "'", "'\"'\"'", all)).
+
+%% Get current timestamp in milliseconds
+current_timestamp_ms() ->
+    erlang:system_time(millisecond).
+
+%% Get current timestamp as ISO 8601 string
+current_iso_timestamp() ->
+    {{Year, Month, Day}, {Hour, Min, Sec}} = calendar:universal_time(),
+    list_to_binary(io_lib:format("~4..0B-~2..0B-~2..0B", [Year, Month, Day])).
 

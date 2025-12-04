@@ -16,16 +16,17 @@
 //// gleam run -m dream_rangefinder --help
 //// ```
 ////
-//// ## Programmatic Usage
+//// ## Programmatic Usage (Builder API)
+////
+//// The recommended way to use Dream Rangefinder programmatically:
 ////
 //// ```gleam
 //// import dream_rangefinder
-//// import dream_rangefinder/config
 ////
-//// let app_config = config.default()
-//// case dream_rangefinder.analyze("./my-project", app_config, None) {
+//// // Simple usage with defaults
+//// case dream_rangefinder.new("./my-project") |> dream_rangefinder.run() {
 ////   Ok(result) -> {
-////     let report = dream_rangefinder.format_report(result, app_config)
+////     let report = dream_rangefinder.format_report(result, config.default())
 ////     // use report
 ////   }
 ////   Error(error) -> {
@@ -34,15 +35,47 @@
 ////   }
 //// }
 //// ```
+////
+//// ## Advanced Usage (Custom Dependencies)
+////
+//// For testing or custom HTTP clients:
+////
+//// ```gleam
+//// import dream_http_client/client
+//// import dream_rangefinder
+//// import dream_rangefinder/types
+////
+//// // Use a custom HTTP client (e.g., with recorder for tests)
+//// let custom_client = client.new
+////   |> client.scheme(http.Https)
+////   |> client.host("hex.pm")
+////   |> client.add_header("authorization", api_key)
+////
+//// case dream_rangefinder.new("./my-project")
+////   |> dream_rangefinder.with_http_client(custom_client)
+////   |> dream_rangefinder.with_console(types.silent_console())
+////   |> dream_rangefinder.run()
+//// {
+////   Ok(result) -> // ...
+////   Error(error) -> // ...
+//// }
+//// ```
 
+import dream_http_client/client.{type ClientRequest}
 import dream_rangefinder/analyze.{type ProgressCallback}
 import dream_rangefinder/cli
 import dream_rangefinder/config.{type Config, type ConfigError}
-import dream_rangefinder/deps.{type FileSystem}
 import dream_rangefinder/format
 import dream_rangefinder/result.{type AnalysisError, type AnalysisResult}
+import dream_rangefinder/types.{
+  type Console, type FileSystem, type ShellRunner, production_console,
+  production_filesystem, production_shell,
+}
+import envoy
+import gleam/http
 import gleam/list
-import gleam/option.{type Option}
+import gleam/option.{type Option, None, Some}
+import gleam/result as gleam_result
 import gleam/set
 
 // Re-export types for public API
@@ -50,14 +83,276 @@ pub type ProgressEvent =
   analyze.ProgressEvent
 
 // ============================================================================
-// Public API
+// Builder API
+// ============================================================================
+
+/// Configuration builder for running analysis.
+///
+/// Create with `new(project_path)`, configure with `with_*` functions,
+/// then execute with `run()`.
+///
+/// ## Example
+///
+/// ```gleam
+/// dream_rangefinder.new("./my-project")
+///   |> dream_rangefinder.with_config(my_config)
+///   |> dream_rangefinder.run()
+/// ```
+pub opaque type Rangefinder {
+  Rangefinder(
+    project_path: String,
+    config: Option(Config),
+    http_client: Option(ClientRequest),
+    filesystem: Option(FileSystem),
+    shell: Option(ShellRunner),
+    console: Option(Console),
+    progress: Option(ProgressCallback),
+  )
+}
+
+/// Create a new analysis builder for the given project path.
+///
+/// The project path should be a directory containing a `gleam.toml` file.
+///
+/// ## Example
+///
+/// ```gleam
+/// let builder = dream_rangefinder.new("./my-project")
+/// ```
+pub fn new(project_path: String) -> Rangefinder {
+  Rangefinder(
+    project_path: project_path,
+    config: None,
+    http_client: None,
+    filesystem: None,
+    shell: None,
+    console: None,
+    progress: None,
+  )
+}
+
+/// Set the configuration for analysis.
+///
+/// If not called, uses `config.default()`.
+///
+/// ## Example
+///
+/// ```gleam
+/// dream_rangefinder.new(".")
+///   |> dream_rangefinder.with_config(config.default())
+/// ```
+pub fn with_config(builder: Rangefinder, app_config: Config) -> Rangefinder {
+  Rangefinder(..builder, config: Some(app_config))
+}
+
+/// Set a custom HTTP client for Hex API calls.
+///
+/// If not called, creates a default client with the HEX_API_KEY from environment.
+///
+/// This is useful for:
+/// - Testing with recorded HTTP responses
+/// - Custom authentication
+/// - Rate limiting configurations
+///
+/// ## Example
+///
+/// ```gleam
+/// let custom_client = client.new
+///   |> client.scheme(http.Https)
+///   |> client.host("hex.pm")
+///   |> client.add_header("authorization", my_api_key)
+///
+/// dream_rangefinder.new(".")
+///   |> dream_rangefinder.with_http_client(custom_client)
+/// ```
+pub fn with_http_client(
+  builder: Rangefinder,
+  http_client: ClientRequest,
+) -> Rangefinder {
+  Rangefinder(..builder, http_client: Some(http_client))
+}
+
+/// Set a custom filesystem implementation.
+///
+/// If not called, uses real filesystem operations via simplifile.
+///
+/// This is useful for testing without touching the actual filesystem.
+///
+/// ## Example
+///
+/// ```gleam
+/// let mock_fs = types.FileSystem(
+///   read: fn(_) { Ok("mock content") },
+///   write: fn(_, _) { Ok(Nil) },
+///   delete: fn(_) { Ok(Nil) },
+///   is_file: fn(_) { Ok(True) },
+/// )
+///
+/// dream_rangefinder.new(".")
+///   |> dream_rangefinder.with_filesystem(mock_fs)
+/// ```
+pub fn with_filesystem(
+  builder: Rangefinder,
+  filesystem: FileSystem,
+) -> Rangefinder {
+  Rangefinder(..builder, filesystem: Some(filesystem))
+}
+
+/// Set a custom shell runner.
+///
+/// If not called, uses real shell command execution.
+///
+/// This is useful for testing without running actual shell commands.
+///
+/// ## Example
+///
+/// ```gleam
+/// let mock_shell = types.ShellRunner(
+///   run: fn(_) { 0 },
+///   run_with_output: fn(_) { #(0, "ok") },
+/// )
+///
+/// dream_rangefinder.new(".")
+///   |> dream_rangefinder.with_shell(mock_shell)
+/// ```
+pub fn with_shell(builder: Rangefinder, shell: ShellRunner) -> Rangefinder {
+  Rangefinder(..builder, shell: Some(shell))
+}
+
+/// Set a custom console for output.
+///
+/// If not called, uses standard output via `io.println`.
+///
+/// Use `types.silent_console()` for quiet operation in tests.
+///
+/// ## Example
+///
+/// ```gleam
+/// // Silent for tests
+/// dream_rangefinder.new(".")
+///   |> dream_rangefinder.with_console(types.silent_console())
+///
+/// // Or capture output
+/// let captured = []
+/// let capturing_console = types.Console(
+///   println: fn(msg) { captured = [msg, ..captured] },
+/// )
+/// ```
+pub fn with_console(builder: Rangefinder, console: Console) -> Rangefinder {
+  Rangefinder(..builder, console: Some(console))
+}
+
+/// Set a progress callback for real-time progress updates.
+///
+/// The callback receives `ProgressEvent` values as analysis proceeds.
+///
+/// ## Example
+///
+/// ```gleam
+/// let progress = fn(event) {
+///   case event {
+///     dream_rangefinder.FetchingVersions(name, i, total) ->
+///       io.println("Fetching " <> name <> " (" <> int.to_string(i) <> "/" <> int.to_string(total) <> ")")
+///     _ -> Nil
+///   }
+/// }
+///
+/// dream_rangefinder.new(".")
+///   |> dream_rangefinder.with_progress(progress)
+/// ```
+pub fn with_progress(
+  builder: Rangefinder,
+  progress: ProgressCallback,
+) -> Rangefinder {
+  Rangefinder(..builder, progress: Some(progress))
+}
+
+/// Execute the analysis with the configured options.
+///
+/// This creates default implementations for any dependencies not explicitly set,
+/// then runs the full compatibility analysis.
+///
+/// ## Returns
+///
+/// - `Ok(AnalysisResult)`: Complete analysis results
+/// - `Error(AnalysisError)`: Fatal error that prevented analysis
+///
+/// ## Example
+///
+/// ```gleam
+/// case dream_rangefinder.new(".") |> dream_rangefinder.run() {
+///   Ok(result) -> {
+///     io.println("Analysis complete!")
+///     let markdown = dream_rangefinder.format_compatibility(result)
+///     // write to file
+///   }
+///   Error(error) -> {
+///     io.println("Error: " <> dream_rangefinder.error_to_string(error))
+///   }
+/// }
+/// ```
+pub fn run(builder: Rangefinder) -> Result(AnalysisResult, AnalysisError) {
+  // Use provided or default config
+  let app_config = option.unwrap(builder.config, config.default())
+
+  // Use provided or default filesystem
+  let filesystem = option.unwrap(builder.filesystem, production_filesystem())
+
+  // Use provided or default shell
+  let shell = option.unwrap(builder.shell, production_shell())
+
+  // Use provided or default console
+  let console = option.unwrap(builder.console, production_console())
+
+  // Use provided or create default HTTP client
+  use http_client <- gleam_result.try(resolve_http_client(builder.http_client))
+
+  // Run the analysis
+  analyze.analyze(
+    builder.project_path,
+    app_config,
+    builder.progress,
+    http_client,
+    filesystem,
+    shell,
+    console,
+  )
+}
+
+fn resolve_http_client(
+  provided: Option(ClientRequest),
+) -> Result(ClientRequest, AnalysisError) {
+  case provided {
+    Some(client_request) -> Ok(client_request)
+    None -> create_default_http_client()
+  }
+}
+
+fn create_default_http_client() -> Result(ClientRequest, AnalysisError) {
+  case envoy.get("HEX_API_KEY") {
+    Ok(api_key) -> {
+      let http_client =
+        client.new
+        |> client.scheme(http.Https)
+        |> client.host("hex.pm")
+        |> client.add_header("authorization", api_key)
+      Ok(http_client)
+    }
+    Error(_) ->
+      Error(result.AuthenticationError(
+        "HEX_API_KEY environment variable not set. "
+        <> "Get an API key from https://hex.pm/settings",
+      ))
+  }
+}
+
+// ============================================================================
+// Legacy API (for backward compatibility)
 // ============================================================================
 
 /// Analyze a Gleam project for dependency compatibility.
 ///
-/// This is the main entry point for programmatic usage. It analyzes the
-/// project at the given path and returns a structured result containing
-/// all compatibility information.
+/// This is a convenience wrapper around the builder API with production defaults.
 ///
 /// ## Arguments
 ///
@@ -87,7 +382,16 @@ pub fn analyze(
   app_config: Config,
   progress: Option(ProgressCallback),
 ) -> Result(AnalysisResult, AnalysisError) {
-  analyze.analyze(project_path, app_config, progress)
+  let builder =
+    new(project_path)
+    |> with_config(app_config)
+
+  let builder_with_progress = case progress {
+    Some(callback) -> with_progress(builder, callback)
+    None -> builder
+  }
+
+  run(builder_with_progress)
 }
 
 /// Get the default configuration.
@@ -118,9 +422,9 @@ pub fn default_config() -> Config {
 ///
 /// ```gleam
 /// import dream_rangefinder
-/// import dream_rangefinder/deps
+/// import dream_rangefinder/types
 ///
-/// let filesystem = deps.production().filesystem
+/// let filesystem = types.production_filesystem()
 /// case dream_rangefinder.parse_config("./compatibility.toml", filesystem) {
 ///   Ok(app_config) -> // use config
 ///   Error(error) -> // handle error

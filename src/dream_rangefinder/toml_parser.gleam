@@ -46,7 +46,7 @@
 //// gleeunit = ">= 1.0.0"
 //// ```
 
-import dream_rangefinder/deps.{type FileSystem}
+import dream_rangefinder/types.{type FileSystem}
 import gleam/dict.{type Dict}
 import gleam/list
 import gleam/option.{type Option, None, Some}

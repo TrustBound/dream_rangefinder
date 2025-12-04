@@ -1,5 +1,5 @@
-import dream_rangefinder/deps
 import dream_rangefinder/project
+import dream_rangefinder/types
 import dream_test/assertions/should.{
   be_error, be_false, be_ok, be_true, contain_string, equal, or_fail_with,
   should,
@@ -19,7 +19,7 @@ pub fn tests() {
   project_fixtures.ensure_temp_base_clean()
 
   // Get production filesystem for tests
-  let filesystem = deps.production().filesystem
+  let filesystem = types.production_filesystem()
 
   describe("project", [
     // Read-only tests can use the shared fixture

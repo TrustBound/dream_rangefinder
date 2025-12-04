@@ -1,5 +1,5 @@
 import dream_rangefinder/config.{FileReadError, InvalidValue, TomlParseError}
-import dream_rangefinder/deps
+import dream_rangefinder/types
 import dream_rangefinder/version.{Version}
 import dream_test/assertions/should.{
   be_error, be_ok, contain_string, equal, or_fail_with, should,
@@ -10,7 +10,7 @@ import gleam/dict
 const fixtures_path = "test/fixtures/config/"
 
 fn filesystem() {
-  deps.production().filesystem
+  types.production_filesystem()
 }
 
 pub fn tests() {
@@ -544,7 +544,8 @@ pub fn tests() {
       }),
       it("includes field name for InvalidValue", fn() {
         // Arrange
-        let error = InvalidValue(field: "rate_limit", message: "must be positive")
+        let error =
+          InvalidValue(field: "rate_limit", message: "must be positive")
 
         // Act
         let result = config.error_to_string(error)
@@ -557,7 +558,8 @@ pub fn tests() {
       }),
       it("includes message for InvalidValue", fn() {
         // Arrange
-        let error = InvalidValue(field: "rate_limit", message: "must be positive")
+        let error =
+          InvalidValue(field: "rate_limit", message: "must be positive")
 
         // Act
         let result = config.error_to_string(error)

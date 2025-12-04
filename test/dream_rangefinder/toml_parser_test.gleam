@@ -1,7 +1,7 @@
-import dream_rangefinder/deps
 import dream_rangefinder/toml_parser.{
   GitDependency, HexDependency, PathDependency,
 }
+import dream_rangefinder/types
 import dream_test/assertions/should.{
   be_error, be_false, be_none, be_ok, be_some, be_true, equal, or_fail_with,
   should,
@@ -11,7 +11,7 @@ import dream_test/unit.{describe, it}
 const fixtures_path = "test/fixtures/toml/"
 
 fn filesystem() {
-  deps.production().filesystem
+  types.production_filesystem()
 }
 
 pub fn tests() {

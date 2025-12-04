@@ -16,17 +16,28 @@
 //// ## Example
 ////
 //// ```gleam
+//// import dream_http_client/client
 //// import dream_rangefinder/jobs
 //// import dream_rangefinder/toml_parser
+//// import dream_rangefinder/types
+//// import gleam/http
+////
+//// // Set up HTTP client and console
+//// let http_client = client.new
+////   |> client.scheme(http.Https)
+////   |> client.host("hex.pm")
+////   |> client.add_header("authorization", api_key)
+////
+//// let console = types.production_console()
 ////
 //// // Parse gleam.toml
-//// let assert Ok(parsed) = toml_parser.parse_file("./gleam.toml")
+//// let assert Ok(parsed) = toml_parser.parse_file("./gleam.toml", filesystem)
 //// let dependencies = toml_parser.filter_hex_dependencies(parsed.dependencies)
 //// let package_names = list.map(dependencies, toml_parser.get_name)
 ////
 //// // Fetch versions with rate limiting
 //// let app_config = config.default()
-//// let fetch_results = jobs.fetch_versions(package_names, app_config)
+//// let fetch_results = jobs.fetch_versions(package_names, app_config, http_client, console)
 ////
 //// // Create test jobs
 //// let test_jobs = jobs.prepare_test_jobs(dependencies, fetch_results, current_versions)
@@ -37,10 +48,11 @@
 ////
 //// All functions in this module are pure and return structured data without I/O.
 
+import dream_http_client/client.{type ClientRequest}
 import dream_rangefinder/config.{type Config}
-import dream_rangefinder/deps.{type Dependencies}
 import dream_rangefinder/hex_client.{type HexError, type HexResult}
 import dream_rangefinder/toml_parser.{type Dependency, HexDependency}
+import dream_rangefinder/types.{type Console}
 import dream_rangefinder/version.{type Version}
 import gleam/dict
 import gleam/erlang/process
@@ -110,6 +122,8 @@ pub type FetchResult {
 ///
 /// - `package_names`: List of package names to fetch versions for
 /// - `app_config`: Configuration containing rate limit settings
+/// - `http_client`: Pre-configured HTTP client with auth headers
+/// - `console`: Console for progress output
 ///
 /// ## Returns
 ///
@@ -118,26 +132,47 @@ pub type FetchResult {
 /// ## Example
 ///
 /// ```gleam
-/// let config = config.default()
-/// let dependencies = deps.production()
-/// let results = jobs.fetch_versions(["gleam_stdlib", "gleam_json"], config, dependencies)
+/// import dream_http_client/client
+/// import gleam/http
+///
+/// let http_client = client.new
+///   |> client.scheme(http.Https)
+///   |> client.host("hex.pm")
+///   |> client.add_header("authorization", api_key)
+///
+/// let console = types.production_console()
+/// let app_config = config.default()
+///
+/// let results = jobs.fetch_versions(
+///   ["gleam_stdlib", "gleam_json"],
+///   app_config,
+///   http_client,
+///   console,
+/// )
 ///
 /// list.each(results, fn(fetch_result) {
 ///   case fetch_result.result {
 ///     Ok(hex_result) -> {
-///       dependencies.console.println(fetch_result.package_name <> ": " <>
-///         int.to_string(list.length(hex_result.versions)) <> " versions")
+///       console.println(fetch_result.package_name <> ": ok")
 ///     }
-///     Error(_) -> dependencies.console.println(fetch_result.package_name <> ": fetch failed")
+///     Error(_) -> console.println(fetch_result.package_name <> ": failed")
 ///   }
 /// })
 /// ```
 pub fn fetch_versions(
   package_names: List(String),
   app_config: Config,
-  dependencies: Dependencies,
+  http_client: ClientRequest,
+  console: Console,
 ) -> List(FetchResult) {
-  fetch_versions_loop(package_names, app_config.rate_limit_delay_ms, 0, [], dependencies)
+  fetch_versions_loop(
+    package_names,
+    app_config.rate_limit_delay_ms,
+    0,
+    [],
+    http_client,
+    console,
+  )
 }
 
 fn fetch_versions_loop(
@@ -145,22 +180,27 @@ fn fetch_versions_loop(
   rate_limit_delay_ms: Int,
   index: Int,
   accumulator: List(FetchResult),
-  dependencies: Dependencies,
+  http_client: ClientRequest,
+  console: Console,
 ) -> List(FetchResult) {
   case remaining {
     [] -> list.reverse(accumulator)
     [name, ..rest] -> {
-      case index > 0 {
-        True -> process.sleep(rate_limit_delay_ms)
-        False -> Nil
-      }
-      let fetch_result = hex_client.fetch_versions(name, dependencies)
+      apply_rate_limit_delay(index, rate_limit_delay_ms)
+      let fetch_result = hex_client.fetch_versions(name, http_client, console)
       let result = FetchResult(package_name: name, result: fetch_result)
       fetch_versions_loop(rest, rate_limit_delay_ms, index + 1, [
         result,
         ..accumulator
-      ], dependencies)
+      ], http_client, console)
     }
+  }
+}
+
+fn apply_rate_limit_delay(index: Int, delay_ms: Int) -> Nil {
+  case index > 0 {
+    True -> process.sleep(delay_ms)
+    False -> Nil
   }
 }
 

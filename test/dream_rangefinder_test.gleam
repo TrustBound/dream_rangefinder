@@ -9,6 +9,7 @@ import dream_test/reporter/bdd.{report}
 import dream_test/runner.{run_all}
 import dream_test/unit.{describe, to_test_cases}
 import gleam/io
+import integration/integration_test
 
 pub fn main() {
   let all_tests =
@@ -20,6 +21,7 @@ pub fn main() {
       jobs_test.tests(),
       format_test.tests(),
       project_test.tests(),
+      integration_test.integration_tests(),
     ])
 
   to_test_cases("dream_rangefinder", all_tests)
