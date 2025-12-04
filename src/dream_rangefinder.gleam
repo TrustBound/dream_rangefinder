@@ -38,6 +38,7 @@
 import dream_rangefinder/analyze.{type ProgressCallback}
 import dream_rangefinder/cli
 import dream_rangefinder/config.{type Config, type ConfigError}
+import dream_rangefinder/deps.{type FileSystem}
 import dream_rangefinder/format
 import dream_rangefinder/result.{type AnalysisError, type AnalysisResult}
 import gleam/list
@@ -117,14 +118,19 @@ pub fn default_config() -> Config {
 ///
 /// ```gleam
 /// import dream_rangefinder
+/// import dream_rangefinder/deps
 ///
-/// case dream_rangefinder.parse_config("./compatibility.toml") {
+/// let filesystem = deps.production().filesystem
+/// case dream_rangefinder.parse_config("./compatibility.toml", filesystem) {
 ///   Ok(app_config) -> // use config
 ///   Error(error) -> // handle error
 /// }
 /// ```
-pub fn parse_config(path: String) -> Result(Config, ConfigError) {
-  config.parse_file(path)
+pub fn parse_config(
+  path: String,
+  filesystem: FileSystem,
+) -> Result(Config, ConfigError) {
+  config.parse_file(path, filesystem)
 }
 
 /// Format an analysis result as the user-facing COMPATIBILITY.md content.

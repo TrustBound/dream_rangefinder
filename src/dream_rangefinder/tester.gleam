@@ -20,18 +20,22 @@
 ////
 //// Test results are cached to avoid redundant tests when both the lowest and
 //// highest compatible version searches test the same version.
+////
+//// ## Dependencies
+////
+//// All external I/O is injected via the `Dependencies` record, enabling
+//// comprehensive testing of this module.
 
+import dream_rangefinder/deps.{type Dependencies}
 import dream_rangefinder/version.{type Version}
 import gleam/dict.{type Dict}
 import gleam/erlang/process
 import gleam/int
-import gleam/io
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/order
 import gleam/set.{type Set}
 import gleam/string
-import simplifile
 import tom
 
 /// Maximum retries when hitting rate limit
@@ -161,6 +165,7 @@ pub type ResolutionFailure {
 /// - `version_to_test`: The specific version to pin and test
 /// - `original_toml`: The original content of `gleam.toml` to restore after testing
 /// - `our_packages`: Set of all package names that are direct dependencies
+/// - `dependencies`: Injectable dependencies for external I/O
 ///
 /// ## Returns
 ///
@@ -180,6 +185,7 @@ pub fn test_version(
   version_to_test: Version,
   original_toml: String,
   our_packages: Set(String),
+  dependencies: Dependencies,
 ) -> Result(VersionTestResult, Nil) {
   test_version_with_retry(
     project_path,
@@ -188,6 +194,7 @@ pub fn test_version(
     original_toml,
     our_packages,
     0,
+    dependencies,
   )
 }
 
@@ -202,6 +209,7 @@ type TestContext {
     attempt: Int,
     toml_path: String,
     manifest_path: String,
+    dependencies: Dependencies,
   )
 }
 
@@ -213,9 +221,12 @@ fn test_version_with_retry(
   original_toml: String,
   our_packages: Set(String),
   attempt: Int,
+  dependencies: Dependencies,
 ) -> Result(VersionTestResult, Nil) {
   let version_string = version.to_string(version_to_test)
-  io.println("  Testing " <> package_name <> " @ " <> version_string <> "...")
+  dependencies.console.println(
+    "  Testing " <> package_name <> " @ " <> version_string <> "...",
+  )
 
   let context =
     TestContext(
@@ -227,6 +238,7 @@ fn test_version_with_retry(
       attempt: attempt,
       toml_path: project_path <> "/gleam.toml",
       manifest_path: project_path <> "/manifest.toml",
+      dependencies: dependencies,
     )
 
   let modified_toml =
@@ -245,18 +257,19 @@ fn write_and_test_version(
   context: TestContext,
   modified_toml: String,
 ) -> Result(VersionTestResult, Nil) {
-  case simplifile.write(context.toml_path, modified_toml) {
+  case context.dependencies.filesystem.write(context.toml_path, modified_toml) {
     Ok(_) -> run_resolution_and_tests(context)
-    Error(write_error) -> handle_write_error(write_error)
+    Error(write_error) -> handle_write_error(write_error, context.dependencies)
   }
 }
 
 /// Handle failed TOML write
 fn handle_write_error(
-  write_error: simplifile.FileError,
+  write_error: String,
+  dependencies: Dependencies,
 ) -> Result(VersionTestResult, Nil) {
-  io.println(
-    "  Failed to write modified gleam.toml: " <> string.inspect(write_error),
+  dependencies.console.println(
+    "  Failed to write modified gleam.toml: " <> write_error,
   )
   Error(Nil)
 }
@@ -265,8 +278,9 @@ fn handle_write_error(
 fn run_resolution_and_tests(
   context: TestContext,
 ) -> Result(VersionTestResult, Nil) {
-  let _ = simplifile.delete(context.manifest_path)
-  let #(exit_code, output) = run_deps_download_with_output(context.project_path)
+  let _ = context.dependencies.filesystem.delete(context.manifest_path)
+  let #(exit_code, output) =
+    run_deps_download_with_output(context.project_path, context.dependencies)
 
   case exit_code == 0 {
     True -> handle_resolution_success(context)
@@ -278,9 +292,18 @@ fn run_resolution_and_tests(
 fn handle_resolution_success(
   context: TestContext,
 ) -> Result(VersionTestResult, Nil) {
-  let resolved = parse_manifest(context.project_path, context.our_packages)
-  let test_passed = run_gleam_test(context.project_path)
-  let _ = simplifile.write(context.toml_path, context.original_toml)
+  let resolved =
+    parse_manifest(
+      context.project_path,
+      context.our_packages,
+      context.dependencies,
+    )
+  let test_passed = run_gleam_test(context.project_path, context.dependencies)
+  let _ =
+    context.dependencies.filesystem.write(
+      context.toml_path,
+      context.original_toml,
+    )
 
   case test_passed {
     True ->
@@ -316,7 +339,7 @@ fn retry_after_rate_limit(
   context: TestContext,
 ) -> Result(VersionTestResult, Nil) {
   let wait_seconds = rate_limit_wait_ms / 1000
-  io.println(
+  context.dependencies.console.println(
     "    ⏳ Rate limited by Hex! Waiting "
     <> int.to_string(wait_seconds)
     <> "s for window reset (attempt "
@@ -325,7 +348,11 @@ fn retry_after_rate_limit(
     <> int.to_string(max_rate_limit_retries)
     <> ")...",
   )
-  let _ = simplifile.write(context.toml_path, context.original_toml)
+  let _ =
+    context.dependencies.filesystem.write(
+      context.toml_path,
+      context.original_toml,
+    )
   process.sleep(rate_limit_wait_ms)
 
   test_version_with_retry(
@@ -335,6 +362,7 @@ fn retry_after_rate_limit(
     context.original_toml,
     context.our_packages,
     context.attempt + 1,
+    context.dependencies,
   )
 }
 
@@ -342,12 +370,16 @@ fn retry_after_rate_limit(
 fn fail_rate_limit_exceeded(
   context: TestContext,
 ) -> Result(VersionTestResult, Nil) {
-  io.println(
+  context.dependencies.console.println(
     "    ❌ Rate limit exceeded after "
     <> int.to_string(max_rate_limit_retries)
     <> " retries",
   )
-  let _ = simplifile.write(context.toml_path, context.original_toml)
+  let _ =
+    context.dependencies.filesystem.write(
+      context.toml_path,
+      context.original_toml,
+    )
   Error(Nil)
 }
 
@@ -357,8 +389,14 @@ fn handle_incompatible_version(
   output: String,
 ) -> Result(VersionTestResult, Nil) {
   let error_summary = extract_resolution_error(output)
-  io.println("    Deps failed to resolve: " <> error_summary)
-  let _ = simplifile.write(context.toml_path, context.original_toml)
+  context.dependencies.console.println(
+    "    Deps failed to resolve: " <> error_summary,
+  )
+  let _ =
+    context.dependencies.filesystem.write(
+      context.toml_path,
+      context.original_toml,
+    )
   Error(Nil)
 }
 
@@ -477,9 +515,12 @@ fn line_starts_with_package(trimmed: String, package_name: String) -> Bool {
 }
 
 /// Run gleam deps download and return exit code + output
-fn run_deps_download_with_output(project_path: String) -> #(Int, String) {
+fn run_deps_download_with_output(
+  project_path: String,
+  dependencies: Dependencies,
+) -> #(Int, String) {
   let command = "cd " <> project_path <> " && gleam deps download 2>&1"
-  run_shell_command_with_output(command)
+  dependencies.shell.run_with_output(command)
 }
 
 /// Extract the key error message from gleam's output
@@ -554,9 +595,9 @@ fn trim_and_filter_empty(
 }
 
 /// Run gleam test in the project directory
-fn run_gleam_test(project_path: String) -> Bool {
+fn run_gleam_test(project_path: String, dependencies: Dependencies) -> Bool {
   let command = "cd " <> project_path <> " && gleam test 2>&1"
-  let result = run_shell_command(command)
+  let result = dependencies.shell.run(command)
   result == 0
 }
 
@@ -564,9 +605,10 @@ fn run_gleam_test(project_path: String) -> Bool {
 fn parse_manifest(
   project_path: String,
   our_packages: Set(String),
+  dependencies: Dependencies,
 ) -> Dict(String, String) {
   let manifest_path = project_path <> "/manifest.toml"
-  case simplifile.read(manifest_path) {
+  case dependencies.filesystem.read(manifest_path) {
     Ok(content) -> {
       case tom.parse(content) {
         Ok(parsed) -> extract_versions_from_manifest(parsed, our_packages)
@@ -649,14 +691,6 @@ fn add_if_our_package(
   }
 }
 
-/// Run a shell command and return exit code
-@external(erlang, "dream_rangefinder_ffi", "run_command")
-fn run_shell_command(command: String) -> Int
-
-/// Run a shell command and return exit code + output
-@external(erlang, "dream_rangefinder_ffi", "run_command_with_output")
-fn run_shell_command_with_output(command: String) -> #(Int, String)
-
 /// Finds the lowest compatible version using binary search.
 ///
 /// Uses a binary search algorithm to efficiently find the oldest version of a
@@ -684,6 +718,7 @@ fn run_shell_command_with_output(command: String) -> #(Int, String)
 /// - `versions`: List of all available versions to search through
 /// - `original_toml`: Original `gleam.toml` content to restore after each test
 /// - `our_packages`: Set of direct dependency package names
+/// - `dependencies`: Injectable dependencies for external I/O
 ///
 /// ## Returns
 ///
@@ -695,6 +730,7 @@ pub fn find_lowest_compatible(
   versions: List(Version),
   original_toml: String,
   our_packages: Set(String),
+  dependencies: Dependencies,
 ) -> Option(VersionTestResult) {
   let sorted = version.sort_ascending(versions)
 
@@ -707,6 +743,7 @@ pub fn find_lowest_compatible(
         sorted,
         original_toml,
         our_packages,
+        dependencies,
       )
   }
 }
@@ -739,6 +776,7 @@ pub fn find_lowest_compatible(
 /// - `versions`: List of all available versions to search through
 /// - `original_toml`: Original `gleam.toml` content to restore after each test
 /// - `our_packages`: Set of direct dependency package names
+/// - `dependencies`: Injectable dependencies for external I/O
 ///
 /// ## Returns
 ///
@@ -750,6 +788,7 @@ pub fn find_highest_compatible(
   versions: List(Version),
   original_toml: String,
   our_packages: Set(String),
+  dependencies: Dependencies,
 ) -> Option(VersionTestResult) {
   // Use ascending order (lowest at index 0, highest at end)
   // Binary search will find rightmost (highest) working version
@@ -764,6 +803,7 @@ pub fn find_highest_compatible(
         sorted,
         original_toml,
         our_packages,
+        dependencies,
       )
   }
 }
@@ -775,6 +815,7 @@ fn binary_search_lowest(
   versions: List(Version),
   original_toml: String,
   our_packages: Set(String),
+  dependencies: Dependencies,
 ) -> Option(VersionTestResult) {
   let length = list.length(versions)
 
@@ -787,6 +828,7 @@ fn binary_search_lowest(
     0,
     length - 1,
     None,
+    dependencies,
   )
 }
 
@@ -799,6 +841,7 @@ fn binary_search_lowest_helper(
   low: Int,
   high: Int,
   best: Option(VersionTestResult),
+  dependencies: Dependencies,
 ) -> Option(VersionTestResult) {
   case low > high {
     True -> best
@@ -813,6 +856,7 @@ fn binary_search_lowest_helper(
               version_at_mid,
               original_toml,
               our_packages,
+              dependencies,
             )
           {
             Ok(result) -> {
@@ -826,6 +870,7 @@ fn binary_search_lowest_helper(
                 low,
                 mid - 1,
                 Some(result),
+                dependencies,
               )
             }
             Error(_) -> {
@@ -839,6 +884,7 @@ fn binary_search_lowest_helper(
                 mid + 1,
                 high,
                 best,
+                dependencies,
               )
             }
           }
@@ -856,6 +902,7 @@ fn binary_search_highest(
   versions: List(Version),
   original_toml: String,
   our_packages: Set(String),
+  dependencies: Dependencies,
 ) -> Option(VersionTestResult) {
   let length = list.length(versions)
 
@@ -868,6 +915,7 @@ fn binary_search_highest(
     0,
     length - 1,
     None,
+    dependencies,
   )
 }
 
@@ -880,6 +928,7 @@ fn binary_search_highest_helper(
   low: Int,
   high: Int,
   best: Option(VersionTestResult),
+  dependencies: Dependencies,
 ) -> Option(VersionTestResult) {
   // Versions are sorted ASCENDING (lowest at index 0, highest at end)
   // We want to find the HIGHEST (rightmost) version that works
@@ -896,6 +945,7 @@ fn binary_search_highest_helper(
               version_at_mid,
               original_toml,
               our_packages,
+              dependencies,
             )
           {
             Ok(result) -> {
@@ -909,6 +959,7 @@ fn binary_search_highest_helper(
                 mid + 1,
                 high,
                 Some(result),
+                dependencies,
               )
             }
             Error(_) -> {
@@ -922,6 +973,7 @@ fn binary_search_highest_helper(
                 low,
                 mid - 1,
                 best,
+                dependencies,
               )
             }
           }
@@ -933,15 +985,15 @@ fn binary_search_highest_helper(
 }
 
 /// Get element at index from list
-fn list_get(list: List(a), index: Int) -> Option(a) {
+fn list_get(input_list: List(a), index: Int) -> Option(a) {
   case index < 0 {
     True -> None
-    False -> list_get_helper(list, index, 0)
+    False -> list_get_helper(input_list, index, 0)
   }
 }
 
-fn list_get_helper(list: List(a), target: Int, current: Int) -> Option(a) {
-  case list {
+fn list_get_helper(input_list: List(a), target: Int, current: Int) -> Option(a) {
+  case input_list {
     [] -> None
     [head, ..tail] ->
       case current == target {
@@ -982,12 +1034,13 @@ fn test_version_cached(
   original_toml: String,
   our_packages: Set(String),
   cache: VersionCache,
+  dependencies: Dependencies,
 ) -> #(Result(VersionTestResult, Nil), VersionCache) {
   let cache_key = version.to_string(version_to_test)
 
   case dict.get(cache, cache_key) {
     Ok(cached_result) -> {
-      io.println("    (cached)")
+      dependencies.console.println("    (cached)")
       #(cached_result, cache)
     }
     Error(_) -> {
@@ -998,6 +1051,7 @@ fn test_version_cached(
           version_to_test,
           original_toml,
           our_packages,
+          dependencies,
         )
       let updated_cache = dict.insert(cache, cache_key, result)
       #(result, updated_cache)
@@ -1016,6 +1070,7 @@ fn binary_search_lowest_cached(
   high: Int,
   best: Option(VersionTestResult),
   cache: VersionCache,
+  dependencies: Dependencies,
 ) -> #(Option(VersionTestResult), VersionCache) {
   case low > high {
     True -> #(best, cache)
@@ -1031,6 +1086,7 @@ fn binary_search_lowest_cached(
               original_toml,
               our_packages,
               cache,
+              dependencies,
             )
           case result {
             Ok(test_result) ->
@@ -1045,6 +1101,7 @@ fn binary_search_lowest_cached(
                 mid - 1,
                 Some(test_result),
                 cache,
+                dependencies,
               )
             Error(_) ->
               // This version doesn't work, try higher
@@ -1058,6 +1115,7 @@ fn binary_search_lowest_cached(
                 high,
                 best,
                 cache,
+                dependencies,
               )
           }
         }
@@ -1103,6 +1161,7 @@ fn binary_search_lowest_cached(
 /// - `current_version`: The version currently resolved in `manifest.toml`, if known
 /// - `original_toml`: Original `gleam.toml` content
 /// - `our_packages`: Set of all direct dependency names
+/// - `dependencies`: Injectable dependencies for external I/O
 ///
 /// ## Returns
 ///
@@ -1131,9 +1190,10 @@ pub fn test_dependency(
   current_version: Option(Version),
   original_toml: String,
   our_packages: Set(String),
+  dependencies: Dependencies,
 ) -> TestResult {
-  io.println("\n=== Testing " <> package_name <> " ===")
-  io.println(
+  dependencies.console.println("\n=== Testing " <> package_name <> " ===")
+  dependencies.console.println(
     "Available versions: " <> int.to_string(list.length(available_versions)),
   )
 
@@ -1160,7 +1220,7 @@ pub fn test_dependency(
       case current_idx {
         Some(idx) -> {
           // OPTIMIZED PATH: We know where the current version is
-          io.println(
+          dependencies.console.println(
             "  Current version: "
             <> version.to_string(option.unwrap(
               current_version,
@@ -1179,6 +1239,7 @@ pub fn test_dependency(
               original_toml,
               our_packages,
               cache,
+              dependencies,
             )
 
           case current_result {
@@ -1195,6 +1256,7 @@ pub fn test_dependency(
                   idx,
                   current_test_result,
                   cache,
+                  dependencies,
                 )
 
               // HIGHEST: Test newest version directly
@@ -1208,6 +1270,7 @@ pub fn test_dependency(
                   idx,
                   current_test_result,
                   cache,
+                  dependencies,
                 )
 
               TestResult(
@@ -1219,7 +1282,9 @@ pub fn test_dependency(
             }
             Error(_) -> {
               // Current version failed - fall back to standard search
-              io.println("  Warning: Current version failed, using full search")
+              dependencies.console.println(
+                "  Warning: Current version failed, using full search",
+              )
               test_dependency_standard(
                 project_path,
                 package_name,
@@ -1228,6 +1293,7 @@ pub fn test_dependency(
                 original_toml,
                 our_packages,
                 cache,
+                dependencies,
               )
             }
           }
@@ -1242,6 +1308,7 @@ pub fn test_dependency(
             original_toml,
             our_packages,
             cache,
+            dependencies,
           )
         }
       }
@@ -1258,6 +1325,7 @@ fn test_dependency_standard(
   original_toml: String,
   our_packages: Set(String),
   cache: VersionCache,
+  dependencies: Dependencies,
 ) -> TestResult {
   // Binary search for lowest
   let #(lowest, cache) =
@@ -1271,6 +1339,7 @@ fn test_dependency_standard(
       list.length(sorted_versions) - 1,
       None,
       cache,
+      dependencies,
     )
 
   // Linear scan from newest for highest (simple and correct)
@@ -1283,6 +1352,7 @@ fn test_dependency_standard(
       our_packages,
       list.length(sorted_versions) - 1,
       cache,
+      dependencies,
     )
 
   TestResult(
@@ -1319,6 +1389,7 @@ fn find_lowest_optimized(
   current_idx: Int,
   current_result: VersionTestResult,
   cache: VersionCache,
+  dependencies: Dependencies,
 ) -> #(Option(VersionTestResult), VersionCache) {
   case current_idx {
     0 -> {
@@ -1329,7 +1400,7 @@ fn find_lowest_optimized(
       // Try the first version (theoretical minimum) directly
       case list_get(sorted_versions, 0) {
         Some(first_version) -> {
-          io.println(
+          dependencies.console.println(
             "  Testing theoretical min: " <> version.to_string(first_version),
           )
           let #(first_result, cache) =
@@ -1340,6 +1411,7 @@ fn find_lowest_optimized(
               original_toml,
               our_packages,
               cache,
+              dependencies,
             )
           case first_result {
             Ok(test_result) -> {
@@ -1358,6 +1430,7 @@ fn find_lowest_optimized(
                 current_idx - 1,
                 Some(current_result),
                 cache,
+                dependencies,
               )
             }
           }
@@ -1378,6 +1451,7 @@ fn find_highest_optimized(
   current_idx: Int,
   current_result: VersionTestResult,
   cache: VersionCache,
+  dependencies: Dependencies,
 ) -> #(Option(VersionTestResult), VersionCache) {
   let last_idx = list.length(sorted_versions) - 1
 
@@ -1390,7 +1464,9 @@ fn find_highest_optimized(
       // Try the newest version directly
       case list_get(sorted_versions, last_idx) {
         Some(newest_version) -> {
-          io.println("  Testing newest: " <> version.to_string(newest_version))
+          dependencies.console.println(
+            "  Testing newest: " <> version.to_string(newest_version),
+          )
           let #(newest_result, cache) =
             test_version_cached(
               project_path,
@@ -1399,6 +1475,7 @@ fn find_highest_optimized(
               original_toml,
               our_packages,
               cache,
+              dependencies,
             )
           case newest_result {
             Ok(test_result) -> {
@@ -1418,6 +1495,7 @@ fn find_highest_optimized(
                 last_idx - 1,
                 current_result,
                 cache,
+                dependencies,
               )
             }
           }
@@ -1440,6 +1518,7 @@ fn binary_search_highest_from_known(
   high: Int,
   best: VersionTestResult,
   cache: VersionCache,
+  dependencies: Dependencies,
 ) -> #(Option(VersionTestResult), VersionCache) {
   case low > high {
     True -> #(Some(best), cache)
@@ -1455,6 +1534,7 @@ fn binary_search_highest_from_known(
               original_toml,
               our_packages,
               cache,
+              dependencies,
             )
           case result {
             Ok(test_result) ->
@@ -1469,6 +1549,7 @@ fn binary_search_highest_from_known(
                 high,
                 test_result,
                 cache,
+                dependencies,
               )
             Error(_) ->
               // This version fails, go LEFT toward known-good
@@ -1482,6 +1563,7 @@ fn binary_search_highest_from_known(
                 mid - 1,
                 best,
                 cache,
+                dependencies,
               )
           }
         }
@@ -1500,6 +1582,7 @@ fn find_highest_linear(
   our_packages: Set(String),
   index: Int,
   cache: VersionCache,
+  dependencies: Dependencies,
 ) -> #(Option(VersionTestResult), VersionCache) {
   case index < 0 {
     True -> #(None, cache)
@@ -1514,6 +1597,7 @@ fn find_highest_linear(
               original_toml,
               our_packages,
               cache,
+              dependencies,
             )
           case result {
             Ok(test_result) -> #(Some(test_result), cache)
@@ -1526,6 +1610,7 @@ fn find_highest_linear(
                 our_packages,
                 index - 1,
                 cache,
+                dependencies,
               )
           }
         }
@@ -1538,6 +1623,7 @@ fn find_highest_linear(
             our_packages,
             index - 1,
             cache,
+            dependencies,
           )
       }
     }
@@ -1610,6 +1696,7 @@ pub type CombinationTestResult {
 /// - `results`: List of `TestResult`s from individual dependency testing
 /// - `original_toml`: Original `gleam.toml` content to restore
 /// - `our_packages`: Set of direct dependency names
+/// - `dependencies`: Injectable dependencies for external I/O
 ///
 /// ## Returns
 ///
@@ -1637,24 +1724,25 @@ pub fn test_minimum_combination(
   results: List(TestResult),
   original_toml: String,
   our_packages: Set(String),
+  dependencies: Dependencies,
 ) -> CombinationTestResult {
-  io.println("\n=== Testing Minimum Combination ===")
+  dependencies.console.println("\n=== Testing Minimum Combination ===")
 
   // Extract minimums from results
   let minimums = extract_minimums_from_results(results, [])
 
   case minimums {
     [] -> {
-      io.println("  No minimums found to test")
+      dependencies.console.println("  No minimums found to test")
       CombinationTestSkipped("No minimums discovered")
     }
     minimum_versions -> {
-      io.println(
+      dependencies.console.println(
         "  Testing "
         <> int.to_string(list.length(minimum_versions))
         <> " packages at their minimums:",
       )
-      print_minimum_versions(minimum_versions)
+      print_minimum_versions(minimum_versions, dependencies)
 
       // Modify gleam.toml to pin ALL packages to their minimums
       let modified_toml =
@@ -1667,34 +1755,42 @@ pub fn test_minimum_combination(
       let toml_path = project_path <> "/gleam.toml"
       let manifest_path = project_path <> "/manifest.toml"
 
-      case simplifile.write(toml_path, modified_toml) {
+      case dependencies.filesystem.write(toml_path, modified_toml) {
         Ok(_) -> {
           // Delete manifest for fresh resolution
-          let _ = simplifile.delete(manifest_path)
+          let _ = dependencies.filesystem.delete(manifest_path)
 
           // Try to resolve deps
-          let #(exit_code, output) = run_deps_download_with_output(project_path)
+          let #(exit_code, output) =
+            run_deps_download_with_output(project_path, dependencies)
 
           case exit_code == 0 {
             True -> {
-              io.println("  ✅ Dependencies resolved successfully!")
+              dependencies.console.println(
+                "  ✅ Dependencies resolved successfully!",
+              )
 
               // Parse manifest to get actual resolved versions
-              let resolved = parse_manifest(project_path, our_packages)
+              let resolved =
+                parse_manifest(project_path, our_packages, dependencies)
 
               // Run tests
-              let test_result = run_gleam_test(project_path)
+              let test_result = run_gleam_test(project_path, dependencies)
 
               // Restore original
-              let _ = simplifile.write(toml_path, original_toml)
+              let _ = dependencies.filesystem.write(toml_path, original_toml)
 
               case test_result {
                 True -> {
-                  io.println("  ✅ All tests passed with minimum versions!")
+                  dependencies.console.println(
+                    "  ✅ All tests passed with minimum versions!",
+                  )
                   CombinationTestPassed(resolved_deps: resolved)
                 }
                 False -> {
-                  io.println("  ❌ Tests failed with minimum versions")
+                  dependencies.console.println(
+                    "  ❌ Tests failed with minimum versions",
+                  )
                   CombinationTestFailed("Tests failed")
                 }
               }
@@ -1703,14 +1799,22 @@ pub fn test_minimum_combination(
               // Check for rate limiting
               case is_rate_limited(output) {
                 True -> {
-                  io.println("  ⏳ Rate limited - skipping combination test")
-                  let _ = simplifile.write(toml_path, original_toml)
+                  dependencies.console.println(
+                    "  ⏳ Rate limited - skipping combination test",
+                  )
+                  let _ =
+                    dependencies.filesystem.write(toml_path, original_toml)
                   CombinationTestSkipped("Rate limited")
                 }
                 False -> {
-                  io.println("  ❌ Could not resolve dependencies at minimums")
-                  io.println("     " <> extract_resolution_error(output))
-                  let _ = simplifile.write(toml_path, original_toml)
+                  dependencies.console.println(
+                    "  ❌ Could not resolve dependencies at minimums",
+                  )
+                  dependencies.console.println(
+                    "     " <> extract_resolution_error(output),
+                  )
+                  let _ =
+                    dependencies.filesystem.write(toml_path, original_toml)
                   CombinationTestFailed(extract_resolution_error(output))
                 }
               }
@@ -1718,7 +1822,7 @@ pub fn test_minimum_combination(
           }
         }
         Error(_) -> {
-          io.println("  Failed to write modified gleam.toml")
+          dependencies.console.println("  Failed to write modified gleam.toml")
           CombinationTestSkipped("File write error")
         }
       }
@@ -1806,12 +1910,15 @@ fn extract_minimums_from_results(
 }
 
 /// Print minimum versions to stdout
-fn print_minimum_versions(versions: List(#(String, String))) -> Nil {
+fn print_minimum_versions(
+  versions: List(#(String, String)),
+  dependencies: Dependencies,
+) -> Nil {
   case versions {
     [] -> Nil
     [#(name, package_version), ..rest] -> {
-      io.println("    " <> name <> " @ " <> package_version)
-      print_minimum_versions(rest)
+      dependencies.console.println("    " <> name <> " @ " <> package_version)
+      print_minimum_versions(rest, dependencies)
     }
   }
 }

@@ -38,6 +38,7 @@
 //// All functions in this module are pure and return structured data without I/O.
 
 import dream_rangefinder/config.{type Config}
+import dream_rangefinder/deps.{type Dependencies}
 import dream_rangefinder/hex_client.{type HexError, type HexResult}
 import dream_rangefinder/toml_parser.{type Dependency, HexDependency}
 import dream_rangefinder/version.{type Version}
@@ -118,23 +119,25 @@ pub type FetchResult {
 ///
 /// ```gleam
 /// let config = config.default()
-/// let results = jobs.fetch_versions(["gleam_stdlib", "gleam_json"], config)
+/// let dependencies = deps.production()
+/// let results = jobs.fetch_versions(["gleam_stdlib", "gleam_json"], config, dependencies)
 ///
 /// list.each(results, fn(fetch_result) {
 ///   case fetch_result.result {
 ///     Ok(hex_result) -> {
-///       io.println(fetch_result.package_name <> ": " <>
+///       dependencies.console.println(fetch_result.package_name <> ": " <>
 ///         int.to_string(list.length(hex_result.versions)) <> " versions")
 ///     }
-///     Error(_) -> io.println(fetch_result.package_name <> ": fetch failed")
+///     Error(_) -> dependencies.console.println(fetch_result.package_name <> ": fetch failed")
 ///   }
 /// })
 /// ```
 pub fn fetch_versions(
   package_names: List(String),
   app_config: Config,
+  dependencies: Dependencies,
 ) -> List(FetchResult) {
-  fetch_versions_loop(package_names, app_config.rate_limit_delay_ms, 0, [])
+  fetch_versions_loop(package_names, app_config.rate_limit_delay_ms, 0, [], dependencies)
 }
 
 fn fetch_versions_loop(
@@ -142,6 +145,7 @@ fn fetch_versions_loop(
   rate_limit_delay_ms: Int,
   index: Int,
   accumulator: List(FetchResult),
+  dependencies: Dependencies,
 ) -> List(FetchResult) {
   case remaining {
     [] -> list.reverse(accumulator)
@@ -150,12 +154,12 @@ fn fetch_versions_loop(
         True -> process.sleep(rate_limit_delay_ms)
         False -> Nil
       }
-      let fetch_result = hex_client.fetch_versions(name)
+      let fetch_result = hex_client.fetch_versions(name, dependencies)
       let result = FetchResult(package_name: name, result: fetch_result)
       fetch_versions_loop(rest, rate_limit_delay_ms, index + 1, [
         result,
         ..accumulator
-      ])
+      ], dependencies)
     }
   }
 }

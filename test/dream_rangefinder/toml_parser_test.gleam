@@ -1,3 +1,4 @@
+import dream_rangefinder/deps
 import dream_rangefinder/toml_parser.{
   GitDependency, HexDependency, PathDependency,
 }
@@ -9,6 +10,10 @@ import dream_test/unit.{describe, it}
 
 const fixtures_path = "test/fixtures/toml/"
 
+fn filesystem() {
+  deps.production().filesystem
+}
+
 pub fn tests() {
   describe("toml_parser", [
     describe("parse_file", [
@@ -17,7 +22,7 @@ pub fn tests() {
         let path = fixtures_path <> "simple.toml"
 
         // Act
-        let result = toml_parser.parse_file(path)
+        let result = toml_parser.parse_file(path, filesystem())
 
         // Assert
         result
@@ -30,7 +35,7 @@ pub fn tests() {
         let path = fixtures_path <> "simple.toml"
 
         // Act
-        let assert Ok(parsed) = toml_parser.parse_file(path)
+        let assert Ok(parsed) = toml_parser.parse_file(path, filesystem())
 
         // Assert
         parsed.dependencies
@@ -46,7 +51,7 @@ pub fn tests() {
         let path = fixtures_path <> "with_dev_deps.toml"
 
         // Act
-        let assert Ok(parsed) = toml_parser.parse_file(path)
+        let assert Ok(parsed) = toml_parser.parse_file(path, filesystem())
 
         // Assert
         parsed.dev_dependencies
@@ -59,7 +64,7 @@ pub fn tests() {
         let path = fixtures_path <> "git_dependency.toml"
 
         // Act
-        let assert Ok(parsed) = toml_parser.parse_file(path)
+        let assert Ok(parsed) = toml_parser.parse_file(path, filesystem())
 
         // Assert
         parsed.dependencies
@@ -74,7 +79,7 @@ pub fn tests() {
         let path = fixtures_path <> "path_dependency.toml"
 
         // Act
-        let assert Ok(parsed) = toml_parser.parse_file(path)
+        let assert Ok(parsed) = toml_parser.parse_file(path, filesystem())
 
         // Assert
         parsed.dependencies
@@ -87,7 +92,7 @@ pub fn tests() {
         let path = fixtures_path <> "table_hex.toml"
 
         // Act
-        let assert Ok(parsed) = toml_parser.parse_file(path)
+        let assert Ok(parsed) = toml_parser.parse_file(path, filesystem())
 
         // Assert
         parsed.dependencies
@@ -100,7 +105,7 @@ pub fn tests() {
         let path = fixtures_path <> "mixed_deps.toml"
 
         // Act
-        let assert Ok(parsed) = toml_parser.parse_file(path)
+        let assert Ok(parsed) = toml_parser.parse_file(path, filesystem())
 
         // Assert
         let dep_count = case parsed.dependencies {
@@ -117,7 +122,7 @@ pub fn tests() {
         let path = fixtures_path <> "empty_deps.toml"
 
         // Act
-        let assert Ok(parsed) = toml_parser.parse_file(path)
+        let assert Ok(parsed) = toml_parser.parse_file(path, filesystem())
 
         // Assert
         parsed.dependencies
@@ -130,7 +135,7 @@ pub fn tests() {
         let path = fixtures_path <> "no_deps.toml"
 
         // Act
-        let assert Ok(parsed) = toml_parser.parse_file(path)
+        let assert Ok(parsed) = toml_parser.parse_file(path, filesystem())
 
         // Assert
         parsed.dependencies
@@ -143,7 +148,7 @@ pub fn tests() {
         let path = fixtures_path <> "no_deps.toml"
 
         // Act
-        let assert Ok(parsed) = toml_parser.parse_file(path)
+        let assert Ok(parsed) = toml_parser.parse_file(path, filesystem())
 
         // Assert
         let has_content = case parsed.raw_content {
@@ -160,7 +165,7 @@ pub fn tests() {
         let path = fixtures_path <> "nonexistent_file_12345.toml"
 
         // Act
-        let result = toml_parser.parse_file(path)
+        let result = toml_parser.parse_file(path, filesystem())
 
         // Assert
         result
@@ -173,7 +178,7 @@ pub fn tests() {
         let path = fixtures_path <> "invalid.toml"
 
         // Act
-        let result = toml_parser.parse_file(path)
+        let result = toml_parser.parse_file(path, filesystem())
 
         // Assert
         result

@@ -96,6 +96,7 @@
 import argv
 import dream_rangefinder/analyze.{type ProgressEvent}
 import dream_rangefinder/config.{type Config}
+import dream_rangefinder/deps
 import dream_rangefinder/format
 import dream_rangefinder/result
 import gleam/int
@@ -551,7 +552,8 @@ fn load_base_config(config_path: Option(String)) -> Config {
 }
 
 fn load_config_from_file(path: String) -> Config {
-  case config.parse_file(path) {
+  let filesystem = deps.production().filesystem
+  case config.parse_file(path, filesystem) {
     Ok(loaded_config) -> loaded_config
     Error(error) -> {
       io.println(

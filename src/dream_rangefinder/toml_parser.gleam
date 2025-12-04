@@ -11,8 +11,10 @@
 ////
 //// ```gleam
 //// import dream_rangefinder/toml_parser
+//// import dream_rangefinder/deps
 ////
-//// case toml_parser.parse_file("./gleam.toml") {
+//// let filesystem = deps.production().filesystem
+//// case toml_parser.parse_file("./gleam.toml", filesystem) {
 ////   Ok(parsed) -> {
 ////     // Get all Hex dependencies for analysis
 ////     let hex_deps = toml_parser.filter_hex_dependencies(parsed.dependencies)
@@ -44,12 +46,12 @@
 //// gleeunit = ">= 1.0.0"
 //// ```
 
+import dream_rangefinder/deps.{type FileSystem}
 import gleam/dict.{type Dict}
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
-import simplifile
 import tom.{type Toml}
 
 /// Represents a dependency from gleam.toml.
@@ -117,6 +119,7 @@ pub type ParsedToml {
 /// ## Arguments
 ///
 /// - `path`: Path to the gleam.toml file
+/// - `filesystem`: FileSystem dependency for reading files
 ///
 /// ## Returns
 ///
@@ -132,7 +135,8 @@ pub type ParsedToml {
 /// ## Example
 ///
 /// ```gleam
-/// case toml_parser.parse_file("./my-project/gleam.toml") {
+/// let filesystem = deps.production().filesystem
+/// case toml_parser.parse_file("./my-project/gleam.toml", filesystem) {
 ///   Ok(parsed) -> {
 ///     // Use parsed.dependencies, parsed.dev_dependencies
 ///   }
@@ -141,9 +145,12 @@ pub type ParsedToml {
 ///   }
 /// }
 /// ```
-pub fn parse_file(path: String) -> Result(ParsedToml, String) {
+pub fn parse_file(
+  path: String,
+  filesystem: FileSystem,
+) -> Result(ParsedToml, String) {
   use content <- result.try(
-    simplifile.read(path)
+    filesystem.read(path)
     |> result.map_error(format_read_error),
   )
 
@@ -163,8 +170,8 @@ pub fn parse_file(path: String) -> Result(ParsedToml, String) {
 }
 
 /// Format a file read error.
-fn format_read_error(error: simplifile.FileError) -> String {
-  "Failed to read file: " <> string.inspect(error)
+fn format_read_error(error: String) -> String {
+  "Failed to read file: " <> error
 }
 
 /// Format a TOML parse error.

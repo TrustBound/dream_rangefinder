@@ -1,3 +1,4 @@
+import dream_rangefinder/deps
 import dream_rangefinder/project
 import dream_test/assertions/should.{
   be_error, be_false, be_ok, be_true, contain_string, equal, or_fail_with,
@@ -17,12 +18,15 @@ pub fn tests() {
   // Clean temp directory at start of test suite
   project_fixtures.ensure_temp_base_clean()
 
+  // Get production filesystem for tests
+  let filesystem = deps.production().filesystem
+
   describe("project", [
     // Read-only tests can use the shared fixture
     describe("is_valid_project", [
       it("returns true for directory with gleam.toml", fn() {
         // Arrange & Act
-        let result = project.is_valid_project(valid_project_path)
+        let result = project.is_valid_project(valid_project_path, filesystem)
 
         // Assert
         result
@@ -32,7 +36,7 @@ pub fn tests() {
       }),
       it("returns false for directory without gleam.toml", fn() {
         // Arrange & Act
-        let result = project.is_valid_project(empty_project_path)
+        let result = project.is_valid_project(empty_project_path, filesystem)
 
         // Assert
         result
@@ -42,7 +46,7 @@ pub fn tests() {
       }),
       it("returns false for nonexistent directory", fn() {
         // Arrange & Act
-        let result = project.is_valid_project(nonexistent_path)
+        let result = project.is_valid_project(nonexistent_path, filesystem)
 
         // Assert
         result
@@ -55,7 +59,7 @@ pub fn tests() {
     describe("read_gleam_toml", [
       it("succeeds for valid project", fn() {
         // Arrange & Act
-        let result = project.read_gleam_toml(valid_project_path)
+        let result = project.read_gleam_toml(valid_project_path, filesystem)
 
         // Assert
         result
@@ -65,7 +69,8 @@ pub fn tests() {
       }),
       it("returns content with project name", fn() {
         // Arrange & Act
-        let assert Ok(content) = project.read_gleam_toml(valid_project_path)
+        let assert Ok(content) =
+          project.read_gleam_toml(valid_project_path, filesystem)
 
         // Assert
         content
@@ -75,7 +80,7 @@ pub fn tests() {
       }),
       it("returns error for nonexistent project", fn() {
         // Arrange & Act
-        let result = project.read_gleam_toml(nonexistent_path)
+        let result = project.read_gleam_toml(nonexistent_path, filesystem)
 
         // Assert
         result
@@ -94,7 +99,7 @@ pub fn tests() {
           ))
 
         // Act
-        let result = project.read_manifest(temp_path)
+        let result = project.read_manifest(temp_path, filesystem)
 
         // Cleanup
         project_fixtures.cleanup_temp_directory(temp_path)
@@ -107,7 +112,7 @@ pub fn tests() {
       }),
       it("returns error for project without manifest", fn() {
         // Arrange & Act
-        let result = project.read_manifest(empty_project_path)
+        let result = project.read_manifest(empty_project_path, filesystem)
 
         // Assert
         result
@@ -125,7 +130,7 @@ pub fn tests() {
           ))
 
         // Act
-        let result = project.create_backup(temp_path)
+        let result = project.create_backup(temp_path, filesystem)
 
         // Cleanup
         project_fixtures.cleanup_temp_directory(temp_path)
@@ -142,8 +147,8 @@ pub fn tests() {
           project_fixtures.create_temp_project(project_fixtures.unique_id(
             "create_backup_content",
           ))
-        let assert Ok(original) = project.read_gleam_toml(temp_path)
-        let assert Ok(backup) = project.create_backup(temp_path)
+        let assert Ok(original) = project.read_gleam_toml(temp_path, filesystem)
+        let assert Ok(backup) = project.create_backup(temp_path, filesystem)
 
         // Cleanup
         project_fixtures.cleanup_temp_directory(temp_path)
@@ -160,7 +165,7 @@ pub fn tests() {
           project_fixtures.create_temp_project(project_fixtures.unique_id(
             "create_backup_manifest",
           ))
-        let assert Ok(backup) = project.create_backup(temp_path)
+        let assert Ok(backup) = project.create_backup(temp_path, filesystem)
 
         // Determine result
         let has_manifest = case backup.manifest_content {
@@ -179,7 +184,7 @@ pub fn tests() {
       }),
       it("returns error for nonexistent project", fn() {
         // Arrange & Act
-        let result = project.create_backup(nonexistent_path)
+        let result = project.create_backup(nonexistent_path, filesystem)
 
         // Assert
         result
@@ -197,7 +202,7 @@ pub fn tests() {
           ))
 
         // Act
-        let result = project.has_existing_backup(temp_path)
+        let result = project.has_existing_backup(temp_path, filesystem)
 
         // Cleanup
         project_fixtures.cleanup_temp_directory(temp_path)
@@ -214,10 +219,10 @@ pub fn tests() {
           project_fixtures.create_temp_project(project_fixtures.unique_id(
             "has_backup_true",
           ))
-        let assert Ok(_backup) = project.create_backup(temp_path)
+        let assert Ok(_backup) = project.create_backup(temp_path, filesystem)
 
         // Act
-        let result = project.has_existing_backup(temp_path)
+        let result = project.has_existing_backup(temp_path, filesystem)
 
         // Cleanup
         project_fixtures.cleanup_temp_directory(temp_path)
@@ -236,13 +241,13 @@ pub fn tests() {
           project_fixtures.create_temp_project(project_fixtures.unique_id(
             "cleanup_backup",
           ))
-        let assert Ok(_backup) = project.create_backup(temp_path)
+        let assert Ok(_backup) = project.create_backup(temp_path, filesystem)
 
         // Act
-        project.cleanup_backup(temp_path)
+        project.cleanup_backup(temp_path, filesystem)
 
         // Get result before cleanup
-        let has_after = project.has_existing_backup(temp_path)
+        let has_after = project.has_existing_backup(temp_path, filesystem)
 
         // Cleanup
         project_fixtures.cleanup_temp_directory(temp_path)
@@ -261,14 +266,15 @@ pub fn tests() {
           project_fixtures.create_temp_project(project_fixtures.unique_id(
             "restore_backup",
           ))
-        let assert Ok(original) = project.read_gleam_toml(temp_path)
-        let assert Ok(backup) = project.create_backup(temp_path)
+        let assert Ok(original) = project.read_gleam_toml(temp_path, filesystem)
+        let assert Ok(backup) = project.create_backup(temp_path, filesystem)
         let assert Ok(Nil) =
-          project.write_gleam_toml(temp_path, "modified = true")
+          project.write_gleam_toml(temp_path, "modified = true", filesystem)
 
         // Act
-        let assert Ok(Nil) = project.restore_backup(temp_path, backup)
-        let assert Ok(restored) = project.read_gleam_toml(temp_path)
+        let assert Ok(Nil) =
+          project.restore_backup(temp_path, backup, filesystem)
+        let assert Ok(restored) = project.read_gleam_toml(temp_path, filesystem)
 
         // Cleanup
         project_fixtures.cleanup_temp_directory(temp_path)
@@ -288,10 +294,12 @@ pub fn tests() {
             "write_gleam_toml",
           ))
         let test_content = "name = \"modified\"\nversion = \"0.0.1\""
-        let assert Ok(Nil) = project.write_gleam_toml(temp_path, test_content)
+        let assert Ok(Nil) =
+          project.write_gleam_toml(temp_path, test_content, filesystem)
 
         // Act
-        let assert Ok(read_back) = project.read_gleam_toml(temp_path)
+        let assert Ok(read_back) =
+          project.read_gleam_toml(temp_path, filesystem)
 
         // Cleanup
         project_fixtures.cleanup_temp_directory(temp_path)
@@ -304,7 +312,8 @@ pub fn tests() {
       }),
       it("returns error for nonexistent directory", fn() {
         // Arrange & Act
-        let result = project.write_gleam_toml(nonexistent_path, "content")
+        let result =
+          project.write_gleam_toml(nonexistent_path, "content", filesystem)
 
         // Assert
         result
@@ -322,8 +331,8 @@ pub fn tests() {
           ))
 
         // Act
-        project.delete_manifest(temp_path)
-        let result = project.read_manifest(temp_path)
+        project.delete_manifest(temp_path, filesystem)
+        let result = project.read_manifest(temp_path, filesystem)
 
         // Cleanup
         project_fixtures.cleanup_temp_directory(temp_path)

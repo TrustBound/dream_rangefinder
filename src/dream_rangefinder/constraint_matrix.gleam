@@ -35,11 +35,11 @@
 //// })
 //// ```
 
+import dream_rangefinder/deps.{type Console, type Dependencies}
 import dream_rangefinder/hex_client.{type Requirement}
 import dream_rangefinder/version.{type Version}
 import gleam/dict.{type Dict}
 import gleam/erlang/process
-import gleam/io
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/order
@@ -172,8 +172,9 @@ pub type Bottleneck {
 pub fn build_matrix(
   package_names: List(String),
   current_versions: Dict(String, Version),
+  dependencies: Dependencies,
 ) -> ConstraintMatrix {
-  build_matrix_with_dev_deps(package_names, current_versions, set.new())
+  build_matrix_with_dev_deps(package_names, current_versions, set.new(), dependencies)
 }
 
 /// Build the constraint matrix with dev dependency information.
@@ -186,6 +187,7 @@ pub fn build_matrix(
 /// - `package_names`: List of package names to analyze
 /// - `current_versions`: Map of package names to their current versions
 /// - `dev_dependencies`: Set of package names that are dev dependencies
+/// - `dependencies`: Dependencies for HTTP requests and console output
 ///
 /// ## Returns
 ///
@@ -194,13 +196,14 @@ pub fn build_matrix_with_dev_deps(
   package_names: List(String),
   current_versions: Dict(String, Version),
   dev_dependencies: Set(String),
+  dependencies: Dependencies,
 ) -> ConstraintMatrix {
-  io.println("\n=== Building Constraint Matrix ===")
-  io.println("Fetching requirements for each package (with rate limiting)...")
+  dependencies.console.println("\n=== Building Constraint Matrix ===")
+  dependencies.console.println("Fetching requirements for each package (with rate limiting)...")
 
   // Fetch requirements for each package at its current version
   let packages =
-    fetch_all_package_constraints(package_names, current_versions, dev_dependencies)
+    fetch_all_package_constraints(package_names, current_versions, dev_dependencies, dependencies)
 
   // Shared deps are the ones we're analyzing
   let shared_deps_list = package_names
@@ -221,6 +224,7 @@ fn fetch_all_package_constraints(
   package_names: List(String),
   current_versions: Dict(String, Version),
   dev_dependencies: Set(String),
+  dependencies: Dependencies,
 ) -> List(PackageConstraints) {
   fetch_package_constraints_loop(
     package_names,
@@ -228,6 +232,7 @@ fn fetch_all_package_constraints(
     dev_dependencies,
     0,
     [],
+    dependencies,
   )
 }
 
@@ -238,6 +243,7 @@ fn fetch_package_constraints_loop(
   dev_dependencies: Set(String),
   index: Int,
   accumulator: List(PackageConstraints),
+  dependencies: Dependencies,
 ) -> List(PackageConstraints) {
   case remaining_names {
     [] -> list.reverse(accumulator)
@@ -249,7 +255,7 @@ fn fetch_package_constraints_loop(
       }
 
       let updated_accumulator =
-        case fetch_single_package_constraints(name, current_versions, dev_dependencies) {
+        case fetch_single_package_constraints(name, current_versions, dev_dependencies, dependencies) {
           Ok(constraints) -> [constraints, ..accumulator]
           Error(_) -> accumulator
         }
@@ -260,6 +266,7 @@ fn fetch_package_constraints_loop(
         dev_dependencies,
         index + 1,
         updated_accumulator,
+        dependencies,
       )
     }
   }
@@ -270,6 +277,7 @@ fn fetch_single_package_constraints(
   name: String,
   current_versions: Dict(String, Version),
   dev_dependencies: Set(String),
+  dependencies: Dependencies,
 ) -> Result(PackageConstraints, Nil) {
   case dict.get(current_versions, name) {
     Ok(current_version) ->
@@ -277,6 +285,7 @@ fn fetch_single_package_constraints(
         name,
         current_version,
         dev_dependencies,
+        dependencies,
       )
     Error(_) -> Error(Nil)
   }
@@ -287,9 +296,10 @@ fn fetch_requirements_for_version(
   name: String,
   current_version: Version,
   dev_dependencies: Set(String),
+  dependencies: Dependencies,
 ) -> Result(PackageConstraints, Nil) {
-  io.println("  " <> name <> " @ " <> version.to_string(current_version))
-  case hex_client.fetch_requirements(name, current_version) {
+  dependencies.console.println("  " <> name <> " @ " <> version.to_string(current_version))
+  case hex_client.fetch_requirements(name, current_version, dependencies) {
     Ok(requirements) -> {
       let is_dev = set.contains(dev_dependencies, name)
       Ok(PackageConstraints(
@@ -300,7 +310,7 @@ fn fetch_requirements_for_version(
       ))
     }
     Error(error) -> {
-      io.println("    Failed: " <> string.inspect(error))
+      dependencies.console.println("    Failed: " <> string.inspect(error))
       Error(Nil)
     }
   }
@@ -899,9 +909,14 @@ fn format_constraint(constraint: String) -> String {
 ///
 /// - `matrix`: The constraint matrix to print
 /// - `dev_deps`: Set of dev dependency names
-pub fn print_matrix(matrix: ConstraintMatrix, dev_deps: Set(String)) -> Nil {
+/// - `console`: Console dependency for printing
+pub fn print_matrix(
+  matrix: ConstraintMatrix,
+  dev_deps: Set(String),
+  console: Console,
+) -> Nil {
   let report = generate_report(matrix, dev_deps)
-  io.println("\n" <> report)
+  console.println("\n" <> report)
 }
 
 /// Get the theoretical minimum versions based on bottleneck analysis.

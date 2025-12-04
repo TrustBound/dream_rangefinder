@@ -56,6 +56,7 @@
 
 import dream_rangefinder/config.{type Config}
 import dream_rangefinder/constraint_matrix
+import dream_rangefinder/deps
 import dream_rangefinder/hex_client
 import dream_rangefinder/jobs.{type FetchResult}
 import dream_rangefinder/project
@@ -167,14 +168,20 @@ pub fn analyze(
   app_config: Config,
   progress: Option(ProgressCallback),
 ) -> Result(AnalysisResult, AnalysisError) {
-  let start_time = current_timestamp_ms()
-  let started_at = current_iso_timestamp()
+  // Get dependencies for this run
+  let dependencies = deps.production()
+
+  let start_time = dependencies.clock.now_ms()
+  let started_at = dependencies.clock.now_iso()
 
   // Check authentication first
-  use _api_key <- gleam_result.try(check_hex_authentication())
+  use _api_key <- gleam_result.try(check_hex_authentication(dependencies))
 
   // Create backup
-  use backup <- gleam_result.try(create_project_backup(project_path))
+  use backup <- gleam_result.try(create_project_backup(
+    project_path,
+    dependencies.filesystem,
+  ))
 
   // Run analysis with backup restoration on error
   let analysis_result =
@@ -184,11 +191,13 @@ pub fn analyze(
       progress,
       start_time,
       started_at,
+      dependencies,
     )
 
   // Always restore backup
-  let restore_result = project.restore_backup(project_path, backup)
-  project.cleanup_backup(project_path)
+  let restore_result =
+    project.restore_backup(project_path, backup, dependencies.filesystem)
+  project.cleanup_backup(project_path, dependencies.filesystem)
 
   // Check restore result
   use _ <- gleam_result.try(map_restore_error(restore_result))
@@ -196,15 +205,18 @@ pub fn analyze(
   analysis_result
 }
 
-fn check_hex_authentication() -> Result(String, AnalysisError) {
-  hex_client.check_authentication()
+fn check_hex_authentication(
+  dependencies: deps.Dependencies,
+) -> Result(String, AnalysisError) {
+  hex_client.check_authentication(dependencies)
   |> gleam_result.map_error(result.AuthenticationError)
 }
 
 fn create_project_backup(
   project_path: String,
+  filesystem: deps.FileSystem,
 ) -> Result(project.ProjectBackup, AnalysisError) {
-  project.create_backup(project_path)
+  project.create_backup(project_path, filesystem)
   |> gleam_result.map_error(result.BackupError)
 }
 
@@ -221,23 +233,34 @@ fn run_analysis_with_backup(
   progress: Option(ProgressCallback),
   start_time: Int,
   started_at: String,
+  dependencies: deps.Dependencies,
 ) -> Result(AnalysisResult, AnalysisError) {
   // Parse gleam.toml
-  use parsed_toml <- gleam_result.try(parse_project_toml(project_path))
+  use parsed_toml <- gleam_result.try(parse_project_toml(
+    project_path,
+    dependencies.filesystem,
+  ))
 
   let all_dependencies = get_dependencies_to_analyze(parsed_toml, app_config)
   let package_names = list.map(all_dependencies, toml_parser.get_name)
   let dev_dependency_names = get_dev_dependency_names(parsed_toml)
 
   // Fetch versions from Hex
-  let fetch_results = fetch_all_versions(package_names, app_config, progress)
+  let fetch_results =
+    fetch_all_versions(package_names, app_config, progress, dependencies)
 
   // Get current versions from manifest
-  let current_versions = get_current_versions(project_path, package_names)
+  let current_versions =
+    get_current_versions(project_path, package_names, dependencies.filesystem)
 
   // Build constraint matrix
   report_progress(progress, BuildingMatrix(list.length(package_names)))
-  let matrix = constraint_matrix.build_matrix(package_names, current_versions)
+  let matrix =
+    constraint_matrix.build_matrix(
+      package_names,
+      current_versions,
+      dependencies,
+    )
 
   let theoretical_minimums = constraint_matrix.get_theoretical_minimums(matrix)
 
@@ -254,6 +277,7 @@ fn run_analysis_with_backup(
       set.from_list(package_names),
       theoretical_minimums,
       progress,
+      dependencies,
     )
 
   // Test combination
@@ -264,6 +288,7 @@ fn run_analysis_with_backup(
       parsed_toml.raw_content,
       set.from_list(package_names),
       progress,
+      dependencies,
     )
 
   // Build package results
@@ -275,7 +300,7 @@ fn run_analysis_with_backup(
       app_config.exclude,
     )
 
-  let end_time = current_timestamp_ms()
+  let end_time = dependencies.clock.now_ms()
   let duration = end_time - start_time
 
   report_progress(progress, AnalysisComplete(duration))
@@ -298,9 +323,10 @@ fn run_analysis_with_backup(
 
 fn parse_project_toml(
   project_path: String,
+  filesystem: deps.FileSystem,
 ) -> Result(toml_parser.ParsedToml, AnalysisError) {
   let toml_path = project_path <> "/gleam.toml"
-  toml_parser.parse_file(toml_path)
+  toml_parser.parse_file(toml_path, filesystem)
   |> gleam_result.map_error(wrap_toml_parse_error(toml_path, _))
 }
 
@@ -343,9 +369,18 @@ fn fetch_all_versions(
   package_names: List(String),
   app_config: Config,
   progress: Option(ProgressCallback),
+  dependencies: deps.Dependencies,
 ) -> List(FetchResult) {
   let total = list.length(package_names)
-  fetch_all_versions_loop(package_names, app_config, progress, total, 0, [])
+  fetch_all_versions_loop(
+    package_names,
+    app_config,
+    progress,
+    total,
+    0,
+    [],
+    dependencies,
+  )
 }
 
 fn fetch_all_versions_loop(
@@ -355,12 +390,13 @@ fn fetch_all_versions_loop(
   total: Int,
   index: Int,
   accumulator: List(FetchResult),
+  dependencies: deps.Dependencies,
 ) -> List(FetchResult) {
   case remaining {
     [] -> list.reverse(accumulator)
     [name, ..rest] -> {
       report_progress(progress, FetchingVersions(name, index + 1, total))
-      let fetch_results = jobs.fetch_versions([name], app_config)
+      let fetch_results = jobs.fetch_versions([name], app_config, dependencies)
       let single_result = case fetch_results {
         [result] -> {
           report_fetch_result(result, progress)
@@ -372,10 +408,15 @@ fn fetch_all_versions_loop(
             result: Error(hex_client.RequestError("Unexpected result")),
           )
       }
-      fetch_all_versions_loop(rest, app_config, progress, total, index + 1, [
-        single_result,
-        ..accumulator
-      ])
+      fetch_all_versions_loop(
+        rest,
+        app_config,
+        progress,
+        total,
+        index + 1,
+        [single_result, ..accumulator],
+        dependencies,
+      )
     }
   }
 }
@@ -400,8 +441,9 @@ fn report_fetch_result(
 fn get_current_versions(
   project_path: String,
   package_names: List(String),
+  filesystem: deps.FileSystem,
 ) -> Dict(String, Version) {
-  case project.read_manifest(project_path) {
+  case project.read_manifest(project_path, filesystem) {
     Ok(content) -> parse_manifest_versions(content, package_names)
     Error(_) -> dict.new()
   }
@@ -505,6 +547,7 @@ fn run_all_tests(
   our_packages: Set(String),
   theoretical_minimums: Dict(String, Version),
   progress: Option(ProgressCallback),
+  dependencies: deps.Dependencies,
 ) -> List(tester.TestResult) {
   list.map(test_jobs, run_single_test(
     project_path,
@@ -512,6 +555,7 @@ fn run_all_tests(
     our_packages,
     theoretical_minimums,
     progress,
+    dependencies,
     _,
   ))
 }
@@ -522,6 +566,7 @@ fn run_single_test(
   our_packages: Set(String),
   theoretical_minimums: Dict(String, Version),
   progress: Option(ProgressCallback),
+  dependencies: deps.Dependencies,
   job: jobs.DependencyTestJob,
 ) -> tester.TestResult {
   let viable_versions =
@@ -544,6 +589,7 @@ fn run_single_test(
     job.current_version,
     original_toml,
     our_packages,
+    dependencies,
   )
 }
 
@@ -553,6 +599,7 @@ fn run_combination_test(
   original_toml: String,
   our_packages: Set(String),
   progress: Option(ProgressCallback),
+  dependencies: deps.Dependencies,
 ) -> CombinationResult {
   let minimums = list.filter_map(test_results, extract_package_with_minimum)
 
@@ -564,6 +611,7 @@ fn run_combination_test(
       test_results,
       original_toml,
       our_packages,
+      dependencies,
     )
 
   convert_combination_result(tester_result)
@@ -716,10 +764,3 @@ fn report_progress(
     None -> Nil
   }
 }
-
-// FFI for timestamps
-@external(erlang, "dream_rangefinder_ffi", "current_timestamp_ms")
-fn current_timestamp_ms() -> Int
-
-@external(erlang, "dream_rangefinder_ffi", "current_iso_timestamp")
-fn current_iso_timestamp() -> String

@@ -1,4 +1,5 @@
 import dream_rangefinder/config.{FileReadError, InvalidValue, TomlParseError}
+import dream_rangefinder/deps
 import dream_rangefinder/version.{Version}
 import dream_test/assertions/should.{
   be_error, be_ok, contain_string, equal, or_fail_with, should,
@@ -7,6 +8,10 @@ import dream_test/unit.{describe, it}
 import gleam/dict
 
 const fixtures_path = "test/fixtures/config/"
+
+fn filesystem() {
+  deps.production().filesystem
+}
 
 pub fn tests() {
   describe("config", [
@@ -148,7 +153,7 @@ pub fn tests() {
         let path = fixtures_path <> "full.toml"
 
         // Act
-        let result = config.parse_file(path)
+        let result = config.parse_file(path, filesystem())
 
         // Assert
         result
@@ -161,7 +166,7 @@ pub fn tests() {
         let path = fixtures_path <> "full.toml"
 
         // Act
-        let assert Ok(parsed) = config.parse_file(path)
+        let assert Ok(parsed) = config.parse_file(path, filesystem())
 
         // Assert
         parsed.compatibility_file
@@ -174,7 +179,7 @@ pub fn tests() {
         let path = fixtures_path <> "full.toml"
 
         // Act
-        let assert Ok(parsed) = config.parse_file(path)
+        let assert Ok(parsed) = config.parse_file(path, filesystem())
 
         // Assert
         parsed.report_file
@@ -187,7 +192,7 @@ pub fn tests() {
         let path = fixtures_path <> "full.toml"
 
         // Act
-        let assert Ok(parsed) = config.parse_file(path)
+        let assert Ok(parsed) = config.parse_file(path, filesystem())
 
         // Assert
         parsed.matrix_file
@@ -200,7 +205,7 @@ pub fn tests() {
         let path = fixtures_path <> "full.toml"
 
         // Act
-        let assert Ok(parsed) = config.parse_file(path)
+        let assert Ok(parsed) = config.parse_file(path, filesystem())
 
         // Assert
         parsed.include_dev_dependencies
@@ -213,7 +218,7 @@ pub fn tests() {
         let path = fixtures_path <> "full.toml"
 
         // Act
-        let assert Ok(parsed) = config.parse_file(path)
+        let assert Ok(parsed) = config.parse_file(path, filesystem())
 
         // Assert
         parsed.resolve_only
@@ -226,7 +231,7 @@ pub fn tests() {
         let path = fixtures_path <> "full.toml"
 
         // Act
-        let assert Ok(parsed) = config.parse_file(path)
+        let assert Ok(parsed) = config.parse_file(path, filesystem())
 
         // Assert
         parsed.exclude
@@ -239,7 +244,7 @@ pub fn tests() {
         let path = fixtures_path <> "full.toml"
 
         // Act
-        let assert Ok(parsed) = config.parse_file(path)
+        let assert Ok(parsed) = config.parse_file(path, filesystem())
 
         // Assert
         parsed.test_commands
@@ -252,7 +257,7 @@ pub fn tests() {
         let path = fixtures_path <> "full.toml"
 
         // Act
-        let assert Ok(parsed) = config.parse_file(path)
+        let assert Ok(parsed) = config.parse_file(path, filesystem())
 
         // Assert
         parsed.rate_limit_delay_ms
@@ -265,7 +270,7 @@ pub fn tests() {
         let path = fixtures_path <> "full.toml"
 
         // Act
-        let assert Ok(parsed) = config.parse_file(path)
+        let assert Ok(parsed) = config.parse_file(path, filesystem())
 
         // Assert
         parsed.retry_delay_ms
@@ -278,7 +283,7 @@ pub fn tests() {
         let path = fixtures_path <> "full.toml"
 
         // Act
-        let assert Ok(parsed) = config.parse_file(path)
+        let assert Ok(parsed) = config.parse_file(path, filesystem())
 
         // Assert
         parsed.max_retries
@@ -291,7 +296,7 @@ pub fn tests() {
         let path = fixtures_path <> "full.toml"
 
         // Act
-        let assert Ok(parsed) = config.parse_file(path)
+        let assert Ok(parsed) = config.parse_file(path, filesystem())
 
         // Assert
         parsed.strict
@@ -304,7 +309,7 @@ pub fn tests() {
         let path = fixtures_path <> "version_overrides.toml"
 
         // Act
-        let assert Ok(parsed) = config.parse_file(path)
+        let assert Ok(parsed) = config.parse_file(path, filesystem())
 
         // Assert
         dict.get(parsed.minimum_versions, "gleam_stdlib")
@@ -318,7 +323,7 @@ pub fn tests() {
         let path = fixtures_path <> "version_overrides.toml"
 
         // Act
-        let assert Ok(parsed) = config.parse_file(path)
+        let assert Ok(parsed) = config.parse_file(path, filesystem())
 
         // Assert
         dict.get(parsed.minimum_versions, "gleam_json")
@@ -332,7 +337,7 @@ pub fn tests() {
         let path = fixtures_path <> "version_overrides.toml"
 
         // Act
-        let assert Ok(parsed) = config.parse_file(path)
+        let assert Ok(parsed) = config.parse_file(path, filesystem())
 
         // Assert
         dict.get(parsed.maximum_versions, "gleam_http")
@@ -346,7 +351,7 @@ pub fn tests() {
         let path = fixtures_path <> "partial.toml"
 
         // Act
-        let assert Ok(parsed) = config.parse_file(path)
+        let assert Ok(parsed) = config.parse_file(path, filesystem())
 
         // Assert
         parsed.compatibility_file
@@ -359,7 +364,7 @@ pub fn tests() {
         let path = fixtures_path <> "partial.toml"
 
         // Act
-        let assert Ok(parsed) = config.parse_file(path)
+        let assert Ok(parsed) = config.parse_file(path, filesystem())
 
         // Assert
         parsed.report_file
@@ -373,7 +378,7 @@ pub fn tests() {
         let defaults = config.default()
 
         // Act
-        let assert Ok(parsed) = config.parse_file(path)
+        let assert Ok(parsed) = config.parse_file(path, filesystem())
 
         // Assert
         parsed.compatibility_file
@@ -387,7 +392,7 @@ pub fn tests() {
         let defaults = config.default()
 
         // Act
-        let assert Ok(parsed) = config.parse_file(path)
+        let assert Ok(parsed) = config.parse_file(path, filesystem())
 
         // Assert
         parsed.test_commands
@@ -400,7 +405,7 @@ pub fn tests() {
         let path = fixtures_path <> "nonexistent.toml"
 
         // Act
-        let result = config.parse_file(path)
+        let result = config.parse_file(path, filesystem())
 
         // Assert
         result
@@ -413,7 +418,7 @@ pub fn tests() {
         let path = fixtures_path <> "invalid.toml"
 
         // Act
-        let result = config.parse_file(path)
+        let result = config.parse_file(path, filesystem())
 
         // Assert
         result
